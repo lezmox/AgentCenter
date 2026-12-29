@@ -1,0 +1,37 @@
+{
+  "manifestVersion": 2,
+  "id": "agent-center",
+  "name": "AgentCenter",
+  "version": "0.1.0",
+  "description": "Shows who is working in a Claude Code session, on what, and how long it will take: usage limits, agents, steps, suggestions, the newest picture and the road map.",
+  "license": "MIT",
+  "engines": { "orca": ">=1.4.248" },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      { "id": "agent-center", "title": "AgentCenter", "icon": "activity", "entry": "src/panel.ts", "ui": "html" }
+    ],
+    "events": [{ "on": "agent.status.changed" }, { "on": "workspace.changed" }],
+    "hooks": [{ "event": "agent.tool.before" }],
+    "statusBarItems": [{ "id": "phase", "text": "Claude", "icon": "activity", "tooltip": "AgentCenter" }],
+    "settings": [
+      {
+        "key": "language",
+        "title": "Language",
+        "type": "string",
+        "default": "auto",
+        "enum": ["auto", "en", "de"],
+        "enumLabels": ["Automatic", "English", "Deutsch"]
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "agent:read" },
+    { "kind": "terminal:send" },
+    { "kind": "storage:own" },
+    { "kind": "settings:own" }
+  ]
+}
