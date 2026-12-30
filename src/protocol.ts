@@ -1,22 +1,53 @@
 // What the worker tells the panel, and what the panel may ask of it.
-import type { Agent, Call, Limit, Photo, Roadmap, Status, Step, Suggestion } from './types'
+import type { Agent, Call, Job, Photo, Roadmap, Status, Step } from './types'
+
+/** Another agent of the workspace, beside the session the snapshot is about: any kind Orca runs. */
+export type Peer = {
+  id: string
+  /** Orca's name of its kind: 'claude', 'antigravity', 'codex' ... */
+  agent: string
+  title: string
+  model: string
+  status: Status
+  /** Empty for a kind whose transcript cannot be read. */
+  calls: Call[]
+  jobs: Job[]
+  plan: Step[]
+  agents: Agent[]
+}
+
+/** Sent every three seconds, apart from the snapshot, which is large. */
+export type Live = {
+  /** The whole computer's, in percent. */
+  cpu: number
+  /** Memory in bytes: in use, and all there is. */
+  used: number
+  size: number
+  /** Tokens a second over the last minute, and all that the sessions shown have written. */
+  rate: number
+  total: number
+  /** Tokens in each ten seconds of the last five minutes, the newest last. */
+  bars: number[]
+}
 
 /** Everything the panel draws, but for the pictures' bytes. `now` is the worker's clock when it was made. */
 export type Snapshot = {
   now: number
   language: 'en' | 'de' | 'auto'
-  /** False where the focused workspace has no Claude session to show. */
+  /** False where the focused workspace has no agent to show. */
   hasSession: boolean
+  /** The kind of agent `status`, `calls`, `plan` and `agents` are about, as in Peer. */
+  agent: string
+  peers: Peer[]
   model: string
   status: Status
   /** The latest 100 at most, oldest first. */
   calls: Call[]
+  jobs: Job[]
   plan: Step[]
   agents: Agent[]
-  suggestions: Suggestion[]
   /** How long the last agents of each type took, in milliseconds. */
   typical: Record<string, number[]>
-  limits: Limit[]
   roadmap: Roadmap | null
   /** The newest first. */
   photos: Photo[]
@@ -30,13 +61,11 @@ declare module 'orca' {
     'photo.get': { input: { key: string }; output: { data: string | null } }
     'photo.open': { input: { key: string }; output: { ok: boolean } }
     'chimes.toggle': { input: null; output: { chimes: boolean } }
-    'suggestions.pick': { input: { id: string }; output: { ok: boolean } }
-    'suggestions.clear': { input: null; output: { ok: boolean } }
     /** Types text into the session's terminal without sending it; where there is none, `text` comes back to be copied. */
-    'suggestions.take': { input: null; output: { typed: boolean; text: string } }
     'roadmap.approve': { input: null; output: { typed: boolean; text: string } }
   }
   interface PluginPanelEvents {
     'snapshot.changed': Snapshot
+    'live.changed': Live
   }
 }

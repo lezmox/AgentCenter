@@ -136,13 +136,13 @@ const MAIN = [
 ]
 const SUB = [
   user(1, 'Look around'),
-  says(4, 's1', words('STATUS: 30 % | reading')),
+  says(4, 's1', words('## Notes\nReading `src/app.ts` now.')),
   says(5, 's1', use('d1', 'Grep', { pattern: 'x' })),
   result(6, 'd1'),
   says(9, 's2', { type: 'thinking', thinking: '' }, 'end_turn'),
-  says(9, 's2', words('Found it.\nSUGGESTION: Tidy up\nSUGGESTION: Tidy up'), 'end_turn'),
+  says(9, 's2', words('Found it.'), 'end_turn'),
   user(12.5, 'One more', { isMeta: true, origin: { kind: 'coordinator' } }),
-  says(15, 's3', use('d2', 'SubagentHandback', { message: 'Second report.\nSUGGESTION: Paint it' })),
+  says(15, 's3', use('d2', 'SubagentHandback', { message: 'Second report.' })),
   result(15, 'd2'),
   says(16, 's4', words('Handed in.'), 'end_turn'),
 ]
@@ -170,34 +170,31 @@ test('an agent in the background ends, is woken and ends again, in whatever orde
     feed(t)
     const s = t.state()
     assert.equal(s.agents.length, 1, name)
-    const { id, state, startedAt, endedAt, report, role, task: text, model } = s.agents[0]!
+    const { id, state, startedAt, endedAt, report, said, role, task: text, model } = s.agents[0]!
     assert.deepEqual(
-      { id, state, startedAt, endedAt, report, role, text },
-      { id: 'a1', state: 'fertig', startedAt: at(12), endedAt: at(16), report: 'Second report.', role: 'suche', text: 'Look around' },
+      { id, state, startedAt, endedAt, report, said, role, text },
+      { id: 'a1', state: 'fertig', startedAt: at(12), endedAt: at(16), report: 'Second report.', said: 'Handed in.', role: 'suche', text: 'Look around' },
       name,
     )
     assert.ok(model, name)
-    assert.deepEqual(s.suggestions.map(x => x.text).sort(), ['Paint it', 'Tidy up'], name)
-    // The worker remembers by id what was discarded, so a reload must give the same ones.
-    if (name !== 'agent first') assert.deepEqual(s.suggestions.map(x => x.id), [`a1-${at(1)}-0`, `a1-${at(12)}-0`], name)
     assert.deepEqual(s.calls.filter(c => c.agentId === 'a1').map(c => c.state), ['ok', 'ok'], name)
   }
 })
 
-test('an agent at work shows its progress and its last call, and a notice of the run before does not end it', () => {
+test('an agent at work shows what it last said and its last call, and a notice of the run before does not end it', () => {
   const t = fed(...MAIN.slice(0, 3))
   for (const l of SUB.slice(0, 3)) t.sub('a1', l)
   const a = t.state().agents[0]!
-  assert.deepEqual([a.state, a.percent, a.percentAt, a.doing], ['läuft', 30, at(4), 'reading'])
+  assert.deepEqual([a.state, a.said], ['läuft', 'Reading src/app.ts now.'])
   assert.ok(a.last.endsWith(' · x'))
   assert.equal(t.state().status.phase, 'wartet')
   for (const l of SUB.slice(3, 6)) t.sub('a1', l)
-  assert.equal(t.state().agents[0]!.endedAt, at(9))
+  assert.deepEqual([t.state().agents[0]!.endedAt, t.state().agents[0]!.said], [at(9), 'Found it.'])
   t.main(MAIN[5]!)
   t.main(MAIN[6]!)
   t.main(notice(14, 'a1', 'c1', 'completed', 'queued'))
   const woken = t.state().agents[0]!
-  assert.deepEqual([woken.state, woken.percent, woken.report], ['läuft', undefined, undefined])
+  assert.deepEqual([woken.state, woken.said, woken.report], ['läuft', undefined, undefined])
   t.main(notice(15, 'a1', 'c2', 'killed', 'queued'))
   assert.equal(t.state().agents[0]!.state, 'fehler')
 })
@@ -206,7 +203,7 @@ test('agents in the foreground: linked by their meta, ended by their result, ref
   const t = fed(user(0, 'Go'), says(1, 'm1', use('c1', 'Agent', task)), says(1, 'm1', use('c2', 'Task', task)), says(1, 'm1', use('c3', 'Agent', task)))
   t.sub('a1', SUB[1]!)
   t.meta('a1', META)
-  assert.deepEqual(t.state().agents.map(a => [a.id, a.nr, a.percent]), [['a1', 1, 30], ['c2', 2, undefined], ['c3', 3, undefined]])
+  assert.deepEqual(t.state().agents.map(a => [a.id, a.nr, a.said]), [['a1', 1, 'Reading src/app.ts now.'], ['c2', 2, undefined], ['c3', 3, undefined]])
   t.main(result(5, 'c1', { toolUseResult: { status: 'completed', agentId: 'a1', content: [words('# Head\nIt is there.')] } }))
   t.main(result(5, 'c3', {}, true))
   t.sub('a2', says(6, 'z', use('d9', 'Bash')))
@@ -232,4 +229,105 @@ test('only the last calls are kept, by when they were made', () => {
   for (let i = 1; i <= 500; i++) t.main(says(i, `m${i}`, use(`c${i}`, 'Read')))
   const { calls, status } = t.state()
   assert.deepEqual([calls.length, calls[0]!.id, calls.at(-1)!.id, status.calls], [100, 'c401', 'c500', 500])
+})
+
+test('status.said holds the newest clean sentence and survives an automatic turn', () => {
+  const t = fed(
+    user(0, 'Fix it'),
+    says(1, 'm1', words('# Plan\n\nSummary:\n- Checking [`src/a.ts`](src/a.ts) **now**.')),
+    says(2, 'm2', words('| A | Status |\n| --- | --- |\n| X | Done |\n| Y | Open |'), 'end_turn'),
+  )
+  assert.equal(t.state().status.said, 'Checking src/a.ts now.')
+  t.main(user(3, 'tick', { origin: { kind: 'task-notification' } }))
+  assert.equal(t.state().status.said, 'Checking src/a.ts now.')
+  t.main(says(4, 'm3', words('All green.'), 'end_turn'))
+  assert.equal(t.state().status.said, 'All green.')
+  t.main(user(5, 'Something else'))
+  assert.equal(t.state().status.said, undefined)
+})
+
+test('points become the plan until a tool plan takes over or the person prompts again', () => {
+  const tableA = '| Step | Status |\n| --- | --- |\n| Build | Running |\n| Tests | Open |'
+  const tableB = '| Step | Status |\n| --- | --- |\n| Build | Done |\n| Tests | 10 passed, 2 failed |'
+  const t = fed(user(0, 'Go'), says(1, 'm1', words(tableA)))
+  assert.deepEqual(t.state().plan.map(s => [s.content, s.status]), [['Build', 'in_progress'], ['Tests', 'pending']])
+  t.main(says(2, 'm2', words(tableB), 'end_turn'))
+  assert.deepEqual(t.state().plan.map(s => [s.content, s.status, s.isBad, s.result, s.startedAt, s.endedAt]), [
+    ['Build', 'completed', undefined, 'Done', at(1), at(2)],
+    ['Tests', 'completed', true, '10 passed, 2 failed', undefined, at(2)],
+  ])
+  // Person's next prompt drops a points plan completely.
+  t.main(user(3, 'Next'))
+  assert.deepEqual(t.state().plan, [])
+
+  // Tool plan drops an active points plan and ignores later points while unfinished.
+  t.main(says(4, 'm3', words(tableA)))
+  t.main(says(5, 'm4', use('t1', 'TodoWrite', { todos: [{ content: 'Real A', status: 'completed' }, { content: 'Real B', status: 'in_progress' }] })))
+  assert.deepEqual(t.state().plan.map(s => [s.content, s.status]), [['Real A', 'completed'], ['Real B', 'in_progress']])
+  t.main(says(6, 'm5', words(tableB), 'end_turn'))
+  assert.deepEqual(t.state().plan.map(s => s.content), ['Real A', 'Real B'])
+  // After a person prompt, Real B is still not past so points stay ignored.
+  t.main(user(7, 'Continue'))
+  t.main(says(8, 'm6', words(tableB)))
+  assert.deepEqual(t.state().plan.map(s => [s.content, s.isPast]), [['Real A', true], ['Real B', undefined]])
+  // Once the tool plan finishes and clears on the next prompt, points work again; TaskCreate drops them.
+  t.main(says(9, 'm7', use('t2', 'TodoWrite', { todos: [{ content: 'Real A', status: 'completed' }, { content: 'Real B', status: 'completed' }] })))
+  t.main(user(10, 'Fresh'))
+  t.main(says(11, 'm8', words(tableA)))
+  assert.equal(t.state().plan.length, 2)
+  t.main(says(12, 'm9', use('k1', 'TaskCreate', { subject: 'Only tool step' })))
+  t.main(result(13, 'k1', { toolUseResult: { task: { id: '1', subject: 'Only tool step' } } }))
+  assert.deepEqual(t.state().plan.map(s => s.content), ['Only tool step'])
+})
+
+test('background jobs start on backgroundTaskId, outlive turns, and end by notice or TaskStop', () => {
+  const t = fed(
+    user(0, 'Run builds'),
+    says(1, 'm1', use('b1', 'Bash', { command: 'npm run build', description: 'Build app' })),
+    says(2, 'm1', use('b2', 'Bash', { command: 'npm test' })),
+    says(3, 'm1', use('b3', 'Bash', { command: 'npm run watch' })),
+    result(4, 'b1', { toolUseResult: { backgroundTaskId: 'job-1' } }),
+    result(4, 'b2', { toolUseResult: { backgroundTaskId: 'job-2' } }),
+    result(4, 'b3', { toolUseResult: { backgroundTaskId: 'job-3' } }),
+    says(5, 'm2', words('All launched.'), 'end_turn'),
+  )
+  // Turn ended, calls ended, jobs still run.
+  assert.equal(t.state().status.outcome, 'fertig')
+  assert.deepEqual(t.state().calls.map(c => c.state), ['ok', 'ok', 'ok'])
+  assert.deepEqual(t.state().jobs, [
+    { id: 'job-1', title: 'Build app', startedAt: at(1), state: 'läuft' },
+    { id: 'job-2', title: 'npm test', startedAt: at(2), state: 'läuft' },
+    { id: 'job-3', title: 'npm run watch', startedAt: at(3), state: 'läuft' },
+  ])
+
+  // A running notice leaves the job running; completed/failed notices in both shapes end them.
+  t.main(notice(6, 'job-1', '', 'running', 'user'))
+  assert.equal(t.state().jobs[0]!.state, 'läuft')
+  t.main(notice(7, 'job-1', '', 'completed', 'user'))
+  t.main(notice(8, 'job-2', '', 'failed', 'queued'))
+  assert.deepEqual(t.state().jobs.slice(0, 2), [
+    { id: 'job-1', title: 'Build app', startedAt: at(1), endedAt: at(7), state: 'ok' },
+    { id: 'job-2', title: 'npm test', startedAt: at(2), endedAt: at(8), state: 'fehler' },
+  ])
+
+  // Failed TaskStop keeps the job; successful TaskStop removes it (supports task_id and shell_id).
+  t.main(user(9, 'Stop watcher'))
+  assert.equal(t.state().jobs[2]!.state, 'läuft')
+  t.main(says(10, 'm3', use('s1', 'TaskStop', { task_id: 'job-3' })))
+  t.main(result(11, 's1', {}, true))
+  assert.equal(t.state().jobs.length, 3)
+  t.main(says(12, 'm4', use('s2', 'TaskStop', { shell_id: 'job-3' })))
+  t.main(result(13, 's2'))
+  assert.deepEqual(t.state().jobs.map(j => j.id), ['job-1', 'job-2'])
+
+  // state() returns copies, and at most the newest 20 jobs are kept.
+  const copy = t.state().jobs
+  copy[0]!.title = 'mutated'
+  assert.equal(t.state().jobs[0]!.title, 'Build app')
+  for (let i = 4; i <= 26; i++) {
+    t.main(says(20 + i, `mj${i}`, use(`bj${i}`, 'Bash', { command: `cmd ${i}` })))
+    t.main(result(20 + i, `bj${i}`, { toolUseResult: { backgroundTaskId: `job-${i}` } }))
+  }
+  const latest = t.state().jobs
+  assert.deepEqual([latest.length, latest[0]!.id, latest.at(-1)!.id], [20, 'job-7', 'job-26'])
 })

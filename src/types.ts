@@ -11,7 +11,7 @@ export type Stretch = {
 export type Roadmap = { goal: string; stretches: Stretch[] }
 
 /** The cards of the panel, by what they show. */
-export type CardId = 'limits' | 'ask' | 'agents' | 'ideas' | 'photo' | 'way'
+export type CardId = 'live' | 'ask' | 'agents' | 'photo' | 'way'
 
 export type Phase = 'bereit' | 'wartet' | 'denkt' | 'schreibt' | 'tool' | 'freigabe'
 
@@ -32,7 +32,13 @@ export type Step = {
   endedAt?: number
   // Finished before the person's newest task: no longer listed.
   isPast?: true
+  // What the agent's own table says of it, such as '127 passed, 10 failed', and whether that is bad news.
+  result?: string
+  isBad?: true
 }
+
+/** A command that runs on while the agent does something else. */
+export type Job = { id: string; title: string; startedAt: number; endedAt?: number; state: 'läuft' | 'ok' | 'fehler' }
 
 /** The subject an agent works in, which dresses its figure. */
 export type Role =
@@ -51,19 +57,14 @@ export type Agent = {
   role?: Role
   // Its number among those of the same trade in this task, from 1.
   nr?: number
-  // What it says of itself: how far it is, since when, and what it is doing.
-  percent?: number
-  percentAt?: number
-  doing?: string
+  // The newest thing it wrote, in one line.
+  said?: string
   // The task as given, and the first line of the report it handed in.
   task?: string
   report?: string
   // Finished before the person's newest task: no longer listed.
   isPast?: true
 }
-
-/** A next step an agent proposed, for the person to pick. */
-export type Suggestion = { id: string; text: string; from: string; role: Role; isPicked: boolean }
 
 export type Mood = 'arbeitet' | 'denkt' | 'kaffee' | 'fragt' | 'fertig' | 'fehler' | 'schläft'
 
@@ -95,6 +96,8 @@ export type Item = {
 export type Status = {
   phase: Phase
   prompt: string
+  // The newest thing the agent wrote in this turn, in one line.
+  said?: string
   turnStartedAt: number
   turnEndedAt?: number
   calls: number
@@ -104,12 +107,4 @@ export type Status = {
   stepAt?: number
   // The agent whose call waits for approval; absent for the main conversation's.
   askedBy?: string
-}
-
-export type Limit = { kind: string; percentUsed: number; resetsAt?: string }
-
-export type Usage = {
-  model: string
-  // Absent in what an earlier version stored.
-  limits?: Limit[]
 }

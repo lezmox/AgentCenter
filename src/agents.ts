@@ -1,9 +1,9 @@
 // The agents: who is at work, on what, and how long they still need.
 // Pure functions. A figure's markup holds no clock, so it stays the same from second to
 // second and its animation runs on undisturbed; everything that changes is in `rowSvg`.
-import type { Agent, Call, Item, Mood, Role, Row, Status, Step } from './types'
+import type { Agent, Call, Item, Job, Mood, Role, Row, Status, Step } from './types'
 import { AMBER, ARROWS, BAR_H, CLAY as HANDS_ON, GREEN, HEAD_H, PAD, RED, TEXT_X, cardHead, fit, labelOf, nameOf, rail, segments, slab, station, svg, text, ticking, time, widthOf, wrap } from './draw'
-import type { Pair } from './draw'
+import type { Mark, Pair } from './draw'
 import { tr } from './lang'
 import type { Both } from './lang'
 
@@ -23,6 +23,15 @@ export const ROLE: Record<Role, { name: Both; color: Pair }> = {
   allround: { name: ['Assistant', 'Assistent'], color: ['#c4572f', '#f0906b'] },
 }
 export const roleName = (role: Role): string => tr(...ROLE[role].name)
+
+const ANTIGRAVITY: Pair = ['#2d62d9', '#7aa6ff']
+export const agentColor = (kind: string): Pair => (kind.trim().toLowerCase() === 'antigravity' ? ANTIGRAVITY : ROLE.chef.color)
+export const agentName = (kind: string): string => {
+  const k = kind.trim()
+  if (!k || k.toLowerCase() === 'claude') return 'Claude'
+  if (k.toLowerCase() === 'antigravity') return 'Antigravity'
+  return k.charAt(0).toUpperCase() + k.slice(1)
+}
 
 // --- what an agent works on ------------------------------------------------
 
@@ -69,41 +78,15 @@ export const nameOfAgent = (a: Agent): string => `${roleName(a.role ?? 'allround
 export const nextNr = (agents: Agent[], { id, role }: Pick<Agent, 'id' | 'role'>): number =>
   Math.max(0, ...agents.filter(a => a.id !== id && !a.isPast && a.role === role).map(a => a.nr ?? 1)) + 1
 
-// --- what an agent says of itself ------------------------------------------
-
-/** Added to a subagent's task, so that the panel has something to show. */
-export const brief = (): string => `
-
----
-(Added by the user's own AgentCenter panel, which shows them your progress.)
-- In the text before your first tool call, and again whenever you are clearly further along, write one line of its own: STATUS: <percent done> % | <what you are doing now, at most 8 words, in ${tr('English', 'German')}>
-- If you end up with concrete, optional next steps the user might want, put at most 3 at the very end of your final report, however you hand it in, each on a line of its own: ${tr('SUGGESTION', 'VORSCHLAG')}: <one self-contained sentence in ${tr('English', 'German')}, worded as an instruction, not a question>. Leave them out if you have none.
-- Leave all of these lines out where your task asks for a fixed output format. They change nothing else about your task.`
-
-/** The newest progress line in what an agent wrote so far. */
-export const progressIn = (said: string): { percent: number; doing: string } | undefined => {
-  const last = [...said.matchAll(/^[^\p{L}\n]*STATUS[^\p{L}\d\n]*(\d{1,3})\s*%[ \t]*[|:–—-]?[ \t]*(.*)$/gmu)].at(-1)
-  if (!last) return undefined
-  return { percent: Math.max(0, Math.min(99, Number(last[1]))), doing: (last[2] ?? '').replace(/[*`]+/g, '').trim() }
-}
-
-// `SUGGESTION:` or `VORSCHLAG:`, and what an agent makes of it in its own words: `Verbesserungsvorschlag 1:`.
-const SUGGESTS = /^[^\p{L}\n]*(?:\p{L}*VORSCHLAG|(?:improvement )?SUGGESTION)(?:[ \t]*\d+)?[*`]*[ \t]*:/iu
+// Reports written while the panel still asked for such lines hold them.
+const ASKED = /^[^\p{L}\n]*(?:STATUS\b|\p{L}*VORSCHLAG|(?:improvement )?SUGGESTION)(?:[ \t]*\d+)?[*`]*[ \t]*[:\d]/iu
 
 /** The first sentence of a report that says something: no heading, no progress line. */
 export const reportIn = (answer: string): string =>
-  (answer.split('\n').find(l => /\p{L}{2}/u.test(l) && !/^\s*#|^[^\p{L}]*STATUS/u.test(l) && !SUGGESTS.test(l)) ?? '')
+  (answer.split('\n').find(l => /\p{L}{2}/u.test(l) && !/^\s*#/.test(l) && !ASKED.test(l)) ?? '')
     .replace(/^\s*(?:[-*•>]|\d+\.)\s+/, '')
     .replace(/[*`]+/g, '')
     .trim()
-
-export const suggestionsIn = (answer: string): string[] =>
-  answer
-    .split('\n')
-    .filter(l => SUGGESTS.test(l))
-    .map(l => l.replace(SUGGESTS, '').replace(/^[*`\s]+|[*`\s]+$/g, ''))
-    .filter(Boolean)
-    .slice(0, 5)
 
 // --- how long it still takes -----------------------------------------------
 
@@ -114,17 +97,11 @@ export const median = (list: number[]): number | undefined => {
 
 export type Rest = Row['rest']
 
-/**
- * An estimate. An agent's own percentage, from 20 % on, is carried forward at the pace so far; early on, how long agents
- * of its type usually took counts for more. With neither there is none.
- */
+/** An estimate, from how long agents of its type usually took; without that there is none. */
 export const restOf = (a: Agent, now: number, typical: number | undefined): Rest => {
+  if (typical === undefined) return {}
   const elapsed = Math.max(0, now - a.startedAt)
-  const share = (a.percent ?? 0) / 100
-  const own = share >= 0.2 && a.percentAt !== undefined ? Math.max(1, a.percentAt - a.startedAt) / share : undefined
-  const total = own !== undefined && typical !== undefined ? own * share + typical * (1 - share) : (own ?? typical)
-  if (total === undefined) return a.percent === undefined ? {} : { share }
-  return { ms: total - elapsed, share: Math.max(share, Math.min(0.95, elapsed / total)) }
+  return { ms: typical - elapsed, share: Math.min(0.95, elapsed / typical) }
 }
 
 /** The main conversation's, from its plan: the steps left, at the pace of the ones this turn finished. */
@@ -139,7 +116,7 @@ export const restOfPlan = (s: Status, steps: Step[], now: number): Rest => {
 }
 
 export const restText = ({ ms }: Rest): string => {
-  if (ms === undefined) return tr('time left unknown', 'Restzeit noch offen')
+  if (ms === undefined) return ''
   if (ms <= 0) return tr('takes longer than estimated', 'dauert länger als geschätzt')
   if (ms < 10_000) return tr('almost done', 'gleich fertig')
   const about =
@@ -175,6 +152,19 @@ export const isBusy = (d: Row): boolean => d.mood !== 'fertig' && d.mood !== 'fe
 
 export const isLingering = (a: Agent, now: number): boolean => a.endedAt !== undefined && now - a.endedAt < LINGER
 
+// shortcut: a command whose end was never told, such as after a restart, shows this long; ask the system once that annoys.
+const JOB_MOST = 12 * 3_600_000
+const JOB_ENDED = 60_000
+/** The background commands that still run, and those that have just ended. */
+export const jobsNow = (jobs: Job[], now: number): Job[] => jobs.filter(j => now - j.startedAt < JOB_MOST && (j.endedAt === undefined || now - j.endedAt < JOB_ENDED))
+
+/** What a call does. A shell command mostly says it in words of its own: that it is a command need not stand before them. */
+export const callText = ({ tool, detail }: Pick<Call, 'tool' | 'detail'>): string =>
+  detail && /^(Bash|PowerShell|run_command)$/.test(tool) ? detail : [nameOf(tool), detail].filter(Boolean).join(' · ')
+
+// A task that begins with a link says more in the words after it.
+const wordsOf = (prompt: string): string => prompt.replace(/https?:\/\/\S+/g, '').replace(/\s+/g, ' ').trim() || prompt
+
 /** The main conversation, always; then every agent at work, and whoever has just finished. */
 export const rowsOf = (
   s: Status,
@@ -183,35 +173,56 @@ export const rowsOf = (
   agents: Agent[],
   typical: Record<string, number[]>,
   now: number,
+  kind = 'claude',
+  prefix = '',
+  title = '',
+  jobs: Job[] = [],
 ): Row[] => {
   const rows: Row[] = []
+  const lead = agentName(kind)
+  const leadName = `${lead} · ${tr('Project lead', 'Projektleiter')}`
+  const prompt = wordsOf(s.prompt || (title && title.toLowerCase() !== lead.toLowerCase() ? title : ''))
+  const away = jobsNow(jobs, now).filter(j => j.endedAt === undefined)
   // Between two calls it is the model that works: they think.
   const moodAt = (call: Call | undefined): Mood => (!call ? 'denkt' : now - call.startedAt >= COFFEE ? 'kaffee' : 'arbeitet')
   const isAsked = (id: string | undefined): boolean => s.phase === 'freigabe' && s.askedBy === id
   const isInTurn = s.turnStartedAt > 0 && s.turnEndedAt === undefined
   if (isInTurn || isAsked(undefined)) {
     const current = running.find(c => c.agentId === undefined)
-    const tool = current ? [nameOf(current.tool), current.detail].filter(Boolean).join(' · ') : s.phase === 'freigabe' ? tr('Waiting for an agent', 'Wartet auf einen Agenten') : labelOf(s.phase)
-    // In plain words where the plan has them; the tool in hand then stands beside.
-    const step = steps.find(x => x.status === 'in_progress')?.content
+    const tool = current ? callText(current) : s.phase === 'freigabe' ? tr('Waiting for an agent', 'Wartet auf einen Agenten') : labelOf(s.phase)
+    // In its own words, else in the plan's; the tool in hand then stands beside.
+    const words = s.said || steps.find(x => x.status === 'in_progress')?.content
     const asks = isAsked(undefined) && `${labelOf('freigabe')}: ${tr('please decide in the chat', 'bitte im Chat entscheiden')}`
     rows.push({
-      id: 'chef',
+      id: `${prefix}chef`,
       role: 'chef',
       mood: isAsked(undefined) ? 'fragt' : s.phase === 'schreibt' ? 'arbeitet' : moodAt(current),
-      name: roleName('chef'),
-      doing: asks || step || tool,
-      note: asks ? step || s.prompt : step ? tool : s.prompt,
+      name: leadName,
+      doing: asks || words || tool,
+      note: asks ? words || prompt : words ? tool : prompt,
       clock: time(now - s.turnStartedAt),
       ticks: now - s.turnStartedAt,
       rest: restOfPlan(s, steps, now),
     })
+  } else if (away.length) {
+    const since = now - Math.min(...away.map(j => j.startedAt))
+    rows.push({
+      id: `${prefix}chef`,
+      role: 'chef',
+      mood: 'kaffee',
+      name: leadName,
+      doing: tr(`Waits for ${away.length === 1 ? 'a background command' : `${away.length} background commands`}`, `Wartet auf ${away.length === 1 ? 'einen Befehl' : `${away.length} Befehle`} im Hintergrund`),
+      note: prompt,
+      clock: time(since),
+      ticks: since,
+      rest: restOfPlan(s, steps, now),
+    })
   } else {
     rows.push({
-      id: 'chef',
+      id: `${prefix}chef`,
       role: 'chef',
       mood: 'schläft',
-      name: roleName('chef'),
+      name: leadName,
       doing: `${labelOf('bereit')} · ${s.outcome ? `${tr('Last task', 'Letzter Auftrag')} ${outcomeText(s.outcome)}` : tr('Just start typing', 'Schreib einfach los')}`,
       note: '',
       clock: s.turnEndedAt === undefined ? '' : time(s.turnEndedAt - s.turnStartedAt),
@@ -222,7 +233,7 @@ export const rowsOf = (
     const isRunning = a.state === 'läuft'
     if (!isRunning && !isLingering(a, now)) continue
     rows.push({
-      id: a.id,
+      id: `${prefix}${a.id}`,
       role: a.role ?? 'allround',
       mood: isAsked(a.id) && isRunning ? 'fragt' : isRunning ? moodAt(running.find(c => c.agentId === a.id)) : a.state === 'fertig' ? 'fertig' : 'fehler',
       name: nameOfAgent(a),
@@ -230,7 +241,7 @@ export const rowsOf = (
       doing: isAsked(a.id) && isRunning
         ? tr('Needs your approval', 'Braucht deine Freigabe')
         : isRunning
-          ? a.doing || a.last || tr('Just getting started', 'Legt gerade los')
+          ? a.said || a.last || tr('Just getting started', 'Legt gerade los')
           : a.state === 'fertig'
             ? a.report || tr('Done!', 'Fertig!')
             : tr('Did not work out', 'Hat nicht geklappt'),
@@ -244,37 +255,47 @@ export const rowsOf = (
 
 /** When each step was begun and finished, carried from one state of the plan to the next. */
 export const stampSteps = (before: Step[], after: Step[], now: number): Step[] =>
-  after.map(({ content, status }) => {
+  after.map(({ content, status, result, isBad }) => {
     const old = before.find(x => x.content === content)
     const startedAt = old?.startedAt ?? (status === 'in_progress' ? now : undefined)
-    if (status !== 'completed') return { content, status, ...(startedAt !== undefined && { startedAt }) }
+    if (status !== 'completed') return { content, status, ...(startedAt !== undefined && { startedAt }), ...(result && { result }) }
     return {
       content,
       status,
       endedAt: old?.endedAt ?? now,
       ...(startedAt !== undefined && { startedAt }),
       ...(old?.isPast && { isPast: true as const }),
+      ...(result && { result }),
+      ...(isBad && { isBad }),
     }
   })
 
-export type Work = { done: Item[]; next: Item[]; bar: ('ok' | 'bad' | 'now' | 'tr')[] }
+export type Work = { done: Item[]; inHand: Item[]; next: Item[]; bar: ('ok' | 'bad' | 'now' | 'tr')[] }
 
 /** The current task beyond those at work: what is through, in the order it happened, and what is still to come. */
-export const workOf = (agents: Agent[], steps: Step[], isMainAtWork: boolean, now: number): Work => {
+export const workOf = (agents: Agent[], steps: Step[], isMainAtWork: boolean, now: number, prefix = ''): Work => {
   const clockOf = (x: { startedAt?: number; endedAt?: number }): string =>
     x.startedAt === undefined || x.endedAt === undefined ? '' : time(x.endedAt - x.startedAt)
   const team = agents.filter(x => x.state === 'läuft' || !x.isPast)
-  const list = steps.map((x, i) => ({ ...x, id: `step-${i}` })).filter(x => !x.isPast)
+  const list = steps.map((x, i) => ({ ...x, id: `${prefix}step-${i}` })).filter(x => !x.isPast)
   const ended = [
-    ...team.flatMap(x => (x.state === 'läuft' ? [] : [{ at: x.endedAt ?? 0, isShown: !isLingering(x, now), item: { id: x.id, title: `${nameOfAgent(x)} · ${x.description}`, state: x.state, clock: clockOf(x), agentId: x.id } }])),
-    ...list.flatMap(x => (x.status !== 'completed' ? [] : [{ at: x.endedAt ?? 0, isShown: true, item: { id: x.id, title: x.content, state: 'fertig' as const, clock: clockOf(x) } }])),
+    ...team.flatMap(x => (x.state === 'läuft' ? [] : [{ at: x.endedAt ?? 0, isShown: !isLingering(x, now), item: { id: `${prefix}${x.id}`, title: `${nameOfAgent(x)} · ${x.description}`, state: x.state, clock: clockOf(x), agentId: `${prefix}${x.id}` } }])),
+    ...list.flatMap(x => (x.status !== 'completed' ? [] : [{ at: x.endedAt ?? 0, isShown: true, item: { id: x.id, title: x.content, state: x.isBad ? ('fehler' as const) : ('fertig' as const), clock: x.result ?? clockOf(x) } }])),
   ].sort((x, z) => x.at - z.at)
-  // The step in hand is what Claude's own line says; with Claude at rest it is open like the others.
-  const next = list.filter(x => x.status === 'pending' || (x.status === 'in_progress' && !isMainAtWork))
-  const atWork = team.filter(x => x.state === 'läuft').length + (isMainAtWork ? list.filter(x => x.status === 'in_progress').length : 0)
+  // With the agent at rest a step in hand is open like the others.
+  const inHand = isMainAtWork ? list.filter(x => x.status === 'in_progress') : []
+  const next = list.filter(x => x.status !== 'completed' && !inHand.includes(x))
+  const atWork = team.filter(x => x.state === 'läuft').length + inHand.length
+  // A table is as old as the message it stood in: what it calls running may be over by now.
+  const toldAgo = (x: Step): string => {
+    const min = x.status === 'in_progress' && x.startedAt !== undefined ? Math.floor((now - x.startedAt) / 60_000) : 0
+    return min < 2 ? '' : min < 90 ? tr(` · ${min} min ago`, ` · vor ${min} Min.`) : tr(` · ${Math.round(min / 60)} h ago`, ` · vor ${Math.round(min / 60)} Std.`)
+  }
+  const itemOf = (x: (typeof list)[number]): Item => ({ id: x.id, title: x.content, state: 'offen', clock: x.result ? x.result + toldAgo(x) : '' })
   return {
     done: ended.filter(x => x.isShown).map(x => x.item),
-    next: next.map(x => ({ id: x.id, title: x.content, state: 'offen', clock: '' })),
+    inHand: inHand.map(itemOf),
+    next: next.map(itemOf),
     bar: [...ended.map(x => (x.item.state === 'fertig' ? ('ok' as const) : ('bad' as const))), ...Array<'now'>(atWork).fill('now'), ...next.map(() => 'tr' as const)],
   }
 }
@@ -358,20 +379,21 @@ const CONFETTI = ([[6, 4, '#f2bd4b'], [12, 2, '#74b3f2'], [31, 3, '#ec92c5'], [3
   .map(([x, y, fill], i) => r(x, y, 1.5, 1.5, fill, `fall t${(i % 3) + 1}`))
   .join('')
 
+// All that goes on without end moves in steps, some eight a second: smooth, it took a third of a processor core.
 const MOTION = `
-.bob{animation:bob 1.200s steps(1) infinite}.hop{animation:hop .7s ease-in-out infinite}.rest{animation:rest 4s ease-in-out infinite}
+.bob{animation:bob 1.200s steps(1) infinite}.hop{animation:hop .7s steps(4) infinite}.rest{animation:rest 4s steps(4) infinite}
 .tapa,.tapb{animation:tap .44s steps(1) infinite}.tapb{animation-delay:-.22s}.wave{animation:tap .5s steps(1) infinite}
 .eye{transform-box:fill-box;transform-origin:50% 60%;animation:eye 4.300s steps(1) infinite}
-.sway{transform-box:fill-box;transform-origin:50% 100%;animation:sway 1.800s ease-in-out infinite}
-.blip{animation:blip 1s steps(1) infinite}.steam{animation:steam 2.400s linear infinite}.scan{animation:scan 3s ease-in-out infinite}
+.sway{transform-box:fill-box;transform-origin:50% 100%;animation:sway 1.800s steps(4) infinite}
+.blip{animation:blip 1s steps(1) infinite}.steam{animation:steam 2.400s steps(19) infinite}.scan{animation:scan 3s steps(4) infinite}
 .type{transform-box:fill-box;transform-origin:0 50%;animation:type 3s steps(8) infinite}
-.bar{transform-box:fill-box;transform-origin:50% 100%;animation:bar 1.800s ease-in-out infinite}
-.bubble{animation:bubble 1.800s linear infinite}.draw{stroke-dasharray:40;animation:draw 4s linear infinite}
-.pop{transform-box:fill-box;transform-origin:50% 50%;animation:pop 3.600s ease-in-out infinite}.brush{animation:brush 1.800s ease-in-out infinite}
+.bar{transform-box:fill-box;transform-origin:50% 100%;animation:bar 1.800s steps(4) infinite}
+.bubble{animation:bubble 1.800s steps(14) infinite}.draw{stroke-dasharray:40;animation:draw 4s steps(32) infinite}
+.pop{transform-box:fill-box;transform-origin:50% 50%;animation:pop 3.600s steps(4) infinite}.brush{animation:brush 1.800s steps(4) infinite}
 .prop{transform-box:fill-box;transform-origin:50% 50%;animation:prop .3s steps(2) infinite}
-.padl{animation:padl 1.200s ease-in-out infinite}.ball{animation:ball 1.200s linear infinite}
-.gear{transform-origin:42.500px 20.300px;animation:gear 4s linear infinite}.fall{animation:fall 1.400s linear infinite}.zz{animation:zz 3.600s linear infinite}
-.off{opacity:.45}.sip{animation:sip 3.600s ease-in-out infinite}.ask{animation:hop .9s ease-in-out infinite}
+.padl{animation:padl 1.200s steps(4) infinite}.ball{animation:ball 1.200s steps(10) infinite}
+.gear{transform-origin:42.500px 20.300px;animation:gear 4s steps(32) infinite}.fall{animation:fall 1.400s steps(11) infinite}.zz{animation:zz 3.600s steps(29) infinite}
+.off{opacity:.45}.sip{animation:sip 3.600s steps(4) infinite}.ask{animation:hop .9s steps(4) infinite}
 .late{animation-delay:-.6s}.t2{animation-delay:-1.100s}.t3{animation-delay:-.5s}
 @keyframes bob{50%{transform:translateY(-1px)}}@keyframes hop{50%{transform:translateY(-4px)}}@keyframes rest{50%{transform:translateY(.8px)}}
 @keyframes sip{0%,55%,100%{transform:translateY(3px)}70%,85%{transform:none}}@keyframes tap{50%{transform:translateY(-1.500px)}}@keyframes eye{94%{transform:scaleY(.25)}98%{transform:none}}
@@ -388,7 +410,7 @@ const MOTION = `
 @media (prefers-reduced-motion:reduce){*{animation:none!important}}`
 
 /** One Clawd, dressed for the subject, as a station on the line. The same for as long as role, mood and place stay. */
-export const figureSvg = (role: Role, mood: Mood, link: Link = NO_LINK): string => {
+export const figureSvg = (role: Role, mood: Mood, link: Link = NO_LINK, color: Pair = ROLE[role].color): string => {
   const isUp = mood === 'fertig'
   const isTapping = mood === 'arbeitet'
   const arm = (x: number, cls: string): string =>
@@ -411,7 +433,7 @@ export const figureSvg = (role: Role, mood: Mood, link: Link = NO_LINK): string 
   return svg(
     FIGURE_W,
     ROW_H,
-    { a: ROLE[role].color },
+    { a: color },
     `<style>${MOTION}</style>${slab(FIGURE_W, ROW_H, { right: false })}${link.up ? rail(0, TILE_Y) : ''}${link.down ? rail(TILE_Y + TILE_H, ROW_H) : ''}
 <g transform="translate(${PAD} ${TILE_Y})"><rect class="a" width="${TILE_W}" height="${TILE_H}" rx="10" opacity=".14"/>
 <g transform="translate(-1.500 0) scale(1.5)"><ellipse cx="24" cy="31" rx="19" ry="1.200" fill="#000" opacity=".12"/>
@@ -425,8 +447,7 @@ ${extra}</g></g>`,
 // --- the words beside it ---------------------------------------------------
 
 /** Who it is, what it does right now, what is left, what it is all for and how far it is. */
-export const rowSvg = (W: number, d: Row): string => {
-  const { color } = ROLE[d.role]
+export const rowSvg = (W: number, d: Row, color: Pair = ROLE[d.role].color): string => {
   const w = W - PAD
   const share = d.rest.share
   const rest =
@@ -436,8 +457,10 @@ export const rowSvg = (W: number, d: Row): string => {
       ? '<rect class="a pulse" y="47" width="14" height="5" rx="2.500"/>'
       : `<rect class="a" y="47" width="${Math.max(5, w * Math.min(1, share)).toFixed(1)}" height="5" rx="2.500"/>`
   // Semibold runs a little wider than the estimate.
-  const room = w - widthOf(rest, 11.5) * 1.08 - 14
-  const note = room > 50 ? fit(d.note, 11, room) : ''
+  const room = w - (rest ? widthOf(rest, 11.5) * 1.08 + 14 : 0)
+  // With no estimate to show, its own words may take two lines.
+  const [first = '', second = ''] = d.role === 'chef' && !rest ? wrap(d.doing, 12.5, w, 2) : [fit(d.doing, 12.5, w)]
+  const note = !second && room > 64 ? fit(d.note, 11, room) : ''
   const nameRoom = (w - widthOf(d.clock, 12) - 8) * 0.95
   const name = widthOf(d.name, 13) > nameRoom ? (d.name.split(' · ')[0] ?? d.name) : d.name
   return svg(
@@ -448,8 +471,8 @@ export const rowSvg = (W: number, d: Row): string => {
       d.mood === 'schläft'
         ? `${text(0, 22, fit(d.name, 13, w * 0.95), { size: 13, weight: 600, cls: 'a' })}${text(0, 39, fit([d.doing, d.clock].filter(Boolean).join(' · '), 12, w), { size: 12, cls: 's' })}`
         : `${text(0, 11, fit(name, 13, nameRoom), { size: 13, weight: 600, cls: 'a' })}${d.ticks === undefined ? text(w, 11, d.clock, { size: 12, cls: 'm', end: true }) : ticking(w, 11, d.ticks, { size: 12, cls: 'm', end: true })}
-${text(0, 26, fit(d.doing, 12.5, w), { size: 12.5 })}
-${text(0, 41, fit(rest, 11.5, w), { size: 11.5, weight: 600, cls: isBusy(d) && d.mood !== 'fragt' ? 's' : 'a' })}${note ? text(w, 41, note, { size: 11, cls: 'm', end: true }) : ''}
+${text(0, 26, first, { size: 12.5 })}
+${second ? text(0, 41, second, { size: 12.5 }) : rest ? text(0, 41, fit(rest, 11.5, w), { size: 11.5, weight: 600, cls: isBusy(d) && d.mood !== 'fragt' ? 's' : 'a' }) : ''}${note ? text(rest ? w : 0, 41, note, { size: 11, cls: 'm', end: !!rest }) : ''}
 <rect class="tr" y="47" width="${w}" height="5" rx="2.500"/>${bar}`
     }</g>`,
   )
@@ -458,14 +481,15 @@ ${text(0, 41, fit(rest, 11.5, w), { size: 11.5, weight: 600, cls: isBusy(d) && d
 export const ITEM_H = 26
 
 /** One step as a station: ticked off, crossed out or still open, and at its right how long it took or what a click does. */
-export const itemSvg = (W: number, { title, state, right = '' }: { title: string; state: Item['state']; right?: string }, link: Link = NO_LINK): string => {
+export const itemSvg = (W: number, { title, state, right: said = '', ticks, mark }: { title: string; state: Item['state']; right?: string; ticks?: number; mark?: Mark }, link: Link = NO_LINK): string => {
   const cy = ITEM_H / 2
+  const right = ticks === undefined ? fit(said, 12, W * 0.38) : time(ticks)
   return svg(
     W,
     ITEM_H,
-    { ok: GREEN, bad: RED },
-    `${slab(W, ITEM_H)}${link.up ? rail(0, cy - 9) : ''}${link.down ? rail(cy + 9, ITEM_H) : ''}${station(state === 'fertig' ? 'ok' : state === 'fehler' ? 'bad' : 'to', cy)}
-${text(TEXT_X, cy + 4.5, fit(title, 13, W - PAD - TEXT_X - (right ? widthOf(right, 12) + 10 : 0)), { size: 13, cls: 's' })}${right ? text(W - PAD, cy + 4.5, right, { size: 12, cls: 'm', end: true }) : ''}`,
+    { ok: GREEN, bad: RED, wait: AMBER, now: HANDS_ON },
+    `${slab(W, ITEM_H)}${link.up ? rail(0, cy - 9) : ''}${link.down ? rail(cy + 9, ITEM_H) : ''}${station(mark ?? (state === 'fertig' ? 'ok' : state === 'fehler' ? 'bad' : 'to'), cy)}
+${text(TEXT_X, cy + 4.5, fit(title, 13, W - PAD - TEXT_X - (right ? widthOf(right, 12) + 10 : 0)), { size: 13, cls: 's' })}${ticks !== undefined ? ticking(W - PAD, cy + 4.5, ticks, { size: 12, cls: 'm', end: true }) : right ? text(W - PAD, cy + 4.5, right, { size: 12, cls: state === 'fehler' ? 'bad' : 'm', end: true }) : ''}`,
   )
 }
 
@@ -503,36 +527,6 @@ export const noteSvg = (W: number, lines: Line[], link: Link = NO_LINK): { sourc
   return {
     height: H,
     source: svg(W, H, { ok: GREEN, bad: RED, wait: AMBER, now: HANDS_ON }, `${slab(W, H)}${link.down ? rail(0, H) : ''}<rect class="tr" x="${TEXT_X}" y="${NOTE_Y}" width="${w}" height="${H - 8 - NOTE_Y}" rx="8" opacity=".5"/>${body.join('')}`),
-  }
-}
-
-export const PILL_H = 35
-/** A button within a card: a quiet one on grey, or the main one in color, at the left or the right end. */
-export const pillSvg = (W: number, label: string, look: { isMain?: boolean; isEnd?: boolean; left?: boolean; right?: boolean; link?: Link } = {}): string => {
-  const { isMain = false, isEnd = false, left = true, right = true, link = NO_LINK } = look
-  const w = widthOf(label, 12.5) * 1.08 + 28
-  // In line with the words, or at the edge where there is no room for that.
-  const x = isEnd ? W - PAD - w : !left ? 0 : TEXT_X + w + 6 > W ? PAD : TEXT_X
-  return svg(
-    W,
-    PILL_H,
-    { a: HANDS_ON },
-    `${slab(W, PILL_H, { left, right })}${link.down ? rail(0, PILL_H) : ''}<rect class="${isMain ? 'a' : 'tr'}" x="${x.toFixed(1)}" y="1" width="${w.toFixed(1)}" height="28" rx="8"/>${text(x + w / 2, 19.5, label, { size: 12.5, weight: 600, cls: isMain ? 'tick-t' : 't', extra: ' text-anchor="middle"' })}`,
-  )
-}
-
-/** A suggestion as a station that can be ticked. */
-export const ideaSvg = (W: number, idea: { text: string; from: string; isPicked: boolean }): { source: string; height: number } => {
-  const lines = wrap(idea.text, 13, W - PAD - TEXT_X, 6)
-  const H = 4 + lines.length * 17 + 16 + 6
-  return {
-    height: H,
-    source: svg(
-      W,
-      H,
-      { ok: GREEN },
-      `${slab(W, H)}${station(idea.isPicked ? 'ok' : 'to', 13)}${lines.map((l, i) => text(TEXT_X, 17.5 + i * 17, l, { size: 13, cls: idea.isPicked ? 't' : 's' })).join('')}${text(TEXT_X, 17.5 + lines.length * 17 - 1, fit(idea.from, 11.5, W - PAD - TEXT_X), { size: 11.5, cls: 'm' })}`,
-    ),
   }
 }
 

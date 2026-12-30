@@ -2,7 +2,7 @@
 import type { CardId } from './types'
 import { svg } from './draw'
 
-export const CARDS: CardId[] = ['limits', 'ask', 'agents', 'ideas', 'photo', 'way']
+export const CARDS: CardId[] = ['live', 'ask', 'agents', 'photo', 'way']
 const isCard = (x: unknown): x is CardId => CARDS.includes(x as CardId)
 
 /** What is stored, made whole: each card once, one it does not know yet where it would stand by itself. */

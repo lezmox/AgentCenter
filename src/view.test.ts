@@ -1,32 +1,35 @@
 import { assert, test } from 'orca/testing'
-import type { Snapshot } from './protocol'
+import type { Peer, Snapshot } from './protocol'
+import type { Call } from './types'
 import type { View } from './view'
 import { setLanguage } from './lang'
+import { createMeter, paceOf } from './live'
 import { CARDS } from './order'
-import { viewOf } from './view'
+import { viewOf, wideIn } from './view'
 
 setLanguage('en')
 const now = 1_000_000_000
 const snapshot = (more: Partial<Snapshot> = {}): Snapshot => ({
-  now, language: 'en', hasSession: true, model: 'claude-opus-4-5', calls: [], plan: [], agents: [], suggestions: [], typical: {}, limits: [], roadmap: null, photos: [], chimes: true,
+  now, language: 'en', hasSession: true, agent: 'claude', peers: [], model: 'claude-opus-4-5', calls: [], jobs: [], plan: [], agents: [], typical: {}, roadmap: null, photos: [], chimes: true,
   status: { phase: 'denkt', prompt: 'Build it', turnStartedAt: now - 60_000, calls: 3, outcome: '' },
   ...more,
 })
-const view = (more: Partial<View> = {}): View => ({ W: 340, at: now, order: CARDS, look: '', isWorkWide: false, isWayWide: false, photo: null, ...more })
+const live = { cpu: 20, used: 8 * 2 ** 30, size: 16 * 2 ** 30, rate: 42, total: 1234, bars: Array.from({ length: 30 }, () => 1) }
+const view = (more: Partial<View> = {}): View => ({ W: 340, at: now, order: CARDS, look: '', isWorkWide: false, isWayWide: false, photo: null, live: { from: null, to: live }, ...more })
 const keys = (s: Snapshot, v: View, id: string): string[] => viewOf(s, v).cards.find(c => c.id === id)?.pieces.map(p => p.key) ?? []
 const steps = (n: number, status: 'completed' | 'pending') => Array.from({ length: n }, (_, i) => ({ content: `${status} ${i}`, status }))
 const roadmap = { goal: 'Ship', stretches: [{ name: 'Phase 1: Sound', state: 'abnahme' as const, steps: [] }] }
 
 test('shows the cards that have something to say, in the order kept', () => {
-  const { cards } = viewOf(snapshot({ roadmap }), view({ order: ['way', 'photo', 'ideas', 'agents', 'ask', 'limits'] }))
-  assert.deepEqual(cards.map(c => c.id), ['way', 'photo', 'agents', 'ask', 'limits'])
+  const { cards } = viewOf(snapshot({ roadmap }), view({ order: ['way', 'photo', 'agents', 'ask', 'live'] }))
+  assert.deepEqual(cards.map(c => c.id), ['way', 'photo', 'agents', 'ask', 'live'])
   assert.deepEqual(cards[0]?.pieces.map(p => p.key), ['way', 'down'])
-  assert.deepEqual(cards.at(-1)?.pieces.map(p => p.key), ['limits', 'up'])
+  assert.deepEqual(cards.at(-1)?.pieces.map(p => p.key), ['live', 'up'])
 })
 
 test('without a session a calm card stands for the agents, and nothing can be typed', () => {
-  const s = snapshot({ hasSession: false, roadmap, suggestions: [{ id: 'a', text: 'x', from: 'y', role: 'test', isPicked: true }] })
-  assert.deepEqual(viewOf(s, view()).cards.map(c => c.id), ['limits', 'agents', 'photo', 'way'])
+  const s = snapshot({ hasSession: false, roadmap })
+  assert.deepEqual(viewOf(s, view()).cards.map(c => c.id), ['live', 'agents', 'photo', 'way'])
   assert.deepEqual(keys(s, view(), 'agents'), ['rest', 'up', 'down'])
   assert.equal(viewOf(s, view()).next, 60_000)
 })
@@ -40,9 +43,9 @@ test('folds finished steps and cuts a long plan', () => {
 })
 
 test('pieces of a card lie edge to edge', () => {
-  const s = snapshot({ suggestions: [{ id: 'a', text: 'Do it', from: 'Tester', role: 'test', isPicked: true }], plan: steps(4, 'pending') })
+  const s = snapshot({ jobs: [{ id: 'j', title: 'Build', startedAt: now - 5000, state: 'läuft' }], plan: steps(4, 'pending') })
   for (const W of [229, 340, 540])
-    for (const c of viewOf(s, view({ W, look: 'chef' })).cards.filter(c => c.id === 'agents' || c.id === 'ideas')) {
+    for (const c of viewOf(s, view({ W, look: 'chef' })).cards.filter(c => c.id === 'agents')) {
       const area = c.pieces.filter(p => p.key !== 'up' && p.key !== 'down').reduce((n, p) => n + p.images.reduce((m, i) => m + i.width * i.height, 0), 0)
       assert.equal(area, W * c.height, `${c.id} at ${W}`)
     }
@@ -68,4 +71,138 @@ test('the picture has an arrow only where there is one to leaf to', () => {
   assert.deepEqual(at(1), ['open', 'newer', 'up'])
   // On its way: no card at all rather than an empty one.
   assert.deepEqual(keys(snapshot({ photos }), view(), 'photo'), [])
+})
+
+test('wideIn defaults to unfolded and tolerates junk', () => {
+  assert.deepEqual(wideIn(null), { work: true, way: true })
+  assert.deepEqual(wideIn('junk'), { work: true, way: true })
+  assert.deepEqual(wideIn([1, 2]), { work: true, way: true })
+  assert.deepEqual(wideIn({ work: false, way: 'nope' }), { work: false, way: true })
+  assert.deepEqual(wideIn({ work: false, way: false }), { work: false, way: false })
+})
+
+test('without a step list, lists the last 3 non-bookkeeping calls newest last under the row', () => {
+  const call = (id: string, tool: string, state: Call['state'], dur?: number): Call => ({
+    id, tool, detail: `${id}.ts`, startedAt: now - 10_000, ...(dur !== undefined && { endedAt: now - 10_000 + dur }), state,
+  })
+  const calls: Call[] = [
+    call('c0', 'Read', 'ok', 500),
+    call('c1', 'TodoWrite', 'ok', 100),
+    call('c1b', 'update steps', 'ok', 100),
+    call('c2', 'Grep', 'ok', 1000),
+    call('c3', 'Edit', 'fehler', 2000),
+    call('c4', 'Bash', 'abgelehnt', 3000),
+    call('c5', 'Write', 'ok', 4000),
+    call('c6', 'Read', 'läuft'),
+  ]
+  const card = viewOf(snapshot({ calls }), view()).cards.find(c => c.id === 'agents')!
+  const itemKeys = card.pieces.filter(p => p.key.startsWith('item-')).map(p => p.key)
+  assert.deepEqual(itemKeys, ['item-call-c4', 'item-call-c5', 'item-call-c6'])
+  assert.ok(card.pieces.findIndex(p => p.key === 'row-chef') < card.pieces.findIndex(p => p.key === 'item-call-c4'))
+  const c5 = card.pieces.find(p => p.key === 'item-call-c5')!.images[0]!.source
+  const c6 = card.pieces.find(p => p.key === 'item-call-c6')!.images[0]!.source
+  assert.match(c5, /4 s/)
+  assert.match(c6, /now pulse/)
+})
+
+test('peers get prefixed ids, own names and Antigravity color, and join counts and notes', () => {
+  const agPeer: Peer = {
+    id: 'ag1',
+    agent: 'antigravity',
+    title: 'Fix popup',
+    model: 'gemini-3-pro',
+    status: { phase: 'tool', prompt: 'Build popup', turnStartedAt: now - 30_000, calls: 2, outcome: '' },
+    calls: [{ id: 'p1', tool: 'Edit', detail: 'popup.ts', startedAt: now - 5000, endedAt: now - 3000, state: 'ok' }],
+    jobs: [],
+    plan: [
+      { content: 'Write server', status: 'completed', startedAt: now - 20_000, endedAt: now - 10_000 },
+      { content: 'Test server', status: 'pending' },
+    ],
+    agents: [{ id: 'sub', description: 'Verify CSP', model: '', startedAt: now - 5000, state: 'läuft', last: 'Running' }],
+  }
+  const codexPeer: Peer = {
+    id: 'cx1',
+    agent: 'codex',
+    title: 'Codex',
+    model: 'gpt-5',
+    status: { phase: 'bereit', prompt: '', turnStartedAt: 0, calls: 0, outcome: '' },
+    calls: [],
+    jobs: [],
+    plan: [],
+    agents: [],
+  }
+  const s = snapshot({ peers: [agPeer, codexPeer], plan: steps(1, 'pending') })
+  const k = keys(s, view({ look: 'ag1/chef' }), 'agents')
+  assert.ok(k.includes('row-chef') && k.includes('row-ag1/chef') && k.includes('note-ag1/chef') && k.includes('row-ag1/sub') && k.includes('row-cx1/chef'))
+  assert.ok(k.includes('item-ag1/step-0') && k.includes('item-ag1/step-1'))
+  const card = viewOf(s, view()).cards.find(c => c.id === 'agents')!
+  const agRow = card.pieces.find(p => p.key === 'row-ag1/chef')!
+  assert.match(agRow.images[0]!.source, /#7aa6ff|#2d62d9/)
+  assert.match(agRow.images[1]!.source, /Antigravity/)
+  const cxRow = card.pieces.find(p => p.key === 'row-cx1/chef')!
+  assert.match(cxRow.images[1]!.source, /Codex/)
+  const tally = card.pieces.find(p => p.key === 'tally')!.images[0]!.alt
+  assert.match(tally, /3 at work/)
+  assert.match(tally, /1 done/)
+  assert.match(tally, /2 open/)
+  // Empty workspace speaks of agents in general, not Claude Code only.
+  const emptyCard = viewOf(snapshot({ hasSession: false }), view()).cards.find(c => c.id === 'agents')!
+  assert.ok(!/Claude Code/i.test(emptyCard.pieces[0]!.images[0]!.alt))
+})
+
+test('shows what the agent says, its own table and its background commands, and estimates nothing it cannot know', () => {
+  const s = snapshot({
+    status: { phase: 'tool', prompt: 'https://example.org/x Test the launcher', said: 'The build runs; meanwhile I look at the start page.', turnStartedAt: now - 60_000, calls: 3, outcome: '' },
+    calls: [
+      { id: 'c1', tool: 'Bash', detail: 'Build game files', startedAt: now - 40_000, endedAt: now - 39_000, state: 'ok' },
+      { id: 'c2', tool: 'Read', detail: 'shots/home.png', startedAt: now - 2000, state: 'läuft' },
+    ],
+    jobs: [
+      { id: 'j1', title: 'Build game files', startedAt: now - 40_000, state: 'läuft' },
+      { id: 'j2', title: 'Old', startedAt: now - 400_000, endedAt: now - 300_000, state: 'ok' },
+    ],
+  })
+  const alts = (x: Snapshot): string => viewOf(x, view()).cards.find(c => c.id === 'agents')!.pieces.flatMap(p => [p.button?.label ?? '', ...p.images.map(i => i.alt)]).join('\n')
+  const plain = alts(s)
+  assert.match(plain, /The build runs; meanwhile/)
+  assert.match(plain, /Background · Build game files: running/)
+  assert.ok(!/Old|unknown|example\.org/.test(plain))
+  // The command stands there once.
+  assert.deepEqual(keys(s, view(), 'agents').filter(k => k.startsWith('item-')), ['item-job-j1', 'item-call-c2'])
+
+  const plan = [
+    { content: 'Launcher', status: 'completed' as const, result: 'Built' },
+    { content: 'Game tests', status: 'completed' as const, result: '127 passed, 10 failed', isBad: true as const },
+    { content: 'Play', status: 'in_progress' as const, result: 'Running', startedAt: now - 300_000 },
+    { content: 'Game files', status: 'in_progress' as const },
+  ]
+  const card = viewOf({ ...s, plan }, view()).cards.find(c => c.id === 'agents')!
+  assert.match(alts({ ...s, plan }), /Game tests: failed[^]*Play: in progress[^]*Game files: in progress/)
+  assert.match(card.pieces.find(p => p.key === 'item-step-1')!.images[0]!.source, /127 passed/)
+
+  assert.match(card.pieces.find(p => p.key === 'item-step-2')!.images[0]!.source, /Running · 5 min ago/)
+
+  // Its turn is over, but not its work.
+  const idle = { ...s, status: { ...s.status, phase: 'bereit' as const, turnEndedAt: now - 1000, outcome: 'fertig' } }
+  assert.match(alts(idle), /Waits for a background command/)
+  assert.match(alts({ ...idle, jobs: [] }), /Last task finished/)
+})
+
+test('the live card names its values, and stands there before the first reading', () => {
+  const card = (v: View) => viewOf(snapshot(), v).cards.find(c => c.id === 'live')
+  assert.equal(card(view())?.pieces[0]?.images[0]?.alt, 'Live: 42 tokens per second, 1,234 tokens written, CPU 20%, RAM 8.0 of 16.0 GB')
+  assert.equal(card(view({ live: null }))?.height, card(view())?.height)
+})
+
+test('counts a message once, however often it is told, and averages the last minute', () => {
+  const meter = createMeter()
+  meter.hear('a', now - 200_000, 500)
+  meter.hear('b', now - 30_000, 100)
+  meter.hear('b', now - 20_000, 600)
+  meter.hear('b', now - 20_000, 600)
+  meter.hear(undefined, now, 9)
+  meter.hear('c', now, undefined)
+  assert.equal(meter.written().total, 1100)
+  const pace = paceOf([meter.written(), { total: 60, recent: [{ at: now + 500, n: 60 }] }], now)
+  assert.deepEqual([pace.rate, pace.total, pace.bars.at(-1), pace.bars.at(-3), pace.bars.at(-21)], [11, 1160, 60, 600, 500])
 })

@@ -1,4 +1,4 @@
-// Drawing the project's newest pictures, and reading the lines scripts/photo.ps1 and photo.sh write.
+// Drawing the project's newest pictures, and reading the lines windows/pictures.cs and scripts/photo.sh write.
 import type { Photo } from './types'
 import { PAD, cardHead, slab, svg, text } from './draw'
 import { tr } from './lang'

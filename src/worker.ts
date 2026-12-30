@@ -1,15 +1,20 @@
-// The worker: finds the Claude session of the focused workspace, reads along with it, and tells the panel what it sees.
-import type { OrcaWorkerApi } from 'orca/worker'
+// The worker: follows every agent of the focused workspace, reads their transcripts, and tells the panel and popup.
+import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
+import type { PluginRequests } from 'orca'
 // @ts-ignore no typings for Node: the plugin has no dependencies
 import { join } from 'node:path'
-import type { Snapshot } from './protocol'
-import type { Status, Suggestion } from './types'
-import { brief, isLingering, rowsOf } from './agents'
+import type { Peer, Snapshot } from './protocol'
+import type { Call, Status } from './types'
+import { isLingering, rowsOf } from './agents'
 import { REDRAW, labelOf } from './draw'
 import { languageIn, setLanguage, tr } from './lang'
+import { paceOf } from './live'
+import { isWindows } from './native'
+import { createPopup } from './popup'
+import type { Popup } from './popup'
 import { FILES, acceptText, roadmapIn, waitingIn } from './roadmap'
-import { createPhotos, findTranscript, keyOf, openFile, openSession, play, pluginRoot, usageFile, usageIn, watched } from './sources'
-import type { Session } from './sources'
+import { createMachine, createPhotos, findAntigravity, findTranscript, keyOf, openPicture, openSession, play, pluginRoot, watched } from './sources'
+import type { Session, SessionKind } from './sources'
 import type { SessionState } from './transcript'
 
 const POLL = 1000
@@ -17,12 +22,22 @@ const POLL = 1000
 const REFRESH = 5000
 // An answer that comes this quickly finds the person still looking.
 const QUICK = 15_000
-const BRIEFED = "Added by the user's own AgentCenter panel"
+/** After this long without a sign, a session Orca lists no agent for is over, and a done peer leaves. */
+const SILENT = 10 * 60_000
+const MAX_PEERS = 8
+const PEER_CALLS = 20
+const MAX_POST_BYTES = 250_000
 const IDLE: Status = { phase: 'bereit', prompt: '', turnStartedAt: 0, calls: 0, outcome: '' }
+const STORAGE_KEYS = new Set(['order', 'wide'])
+const NOOP_POPUP: Popup = { toggle: async () => {}, receive: () => {}, live: () => {}, close: async () => {} }
+const FALLBACK_KEY = '__fallback__'
 
 type OrcaAgent = Awaited<ReturnType<typeof listAgents>>[number]
 const listAgents = async (orca: OrcaWorkerApi, workspaceId: string) => (await orca.host.call('agents.list', { workspaceId })).agents
 const isAsking = (a: OrcaAgent | undefined): boolean => a?.state === 'blocked' || a?.state === 'waiting'
+const rankOf = (kind: string | null): number => (kind === 'claude' ? 0 : kind === 'antigravity' ? 1 : 2)
+const agentKey = (a: OrcaAgent): string =>
+  `${a.agent ?? 'agent'}:${a.terminalId ? a.terminalId : `:${a.sessionId || a.title || ''}`}`
 
 const durationsIn = (kept: unknown): Record<string, number[]> =>
   kept && typeof kept === 'object'
@@ -32,18 +47,37 @@ const durationsIn = (kept: unknown): Record<string, number[]> =>
 /** Fit to be typed: a line break would send it, and a leading mark would make a command of it. */
 const typable = (text: string): string => text.replace(/[\s\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}]+/gu, ' ').replace(/^[\s!/#&]+/, '').trim()
 
-const takeText = (picked: Suggestion[]): string =>
-  picked.length === 1
-    ? `${tr('Please carry out this suggestion:', 'Bitte setze diesen Vorschlag um:')} ${picked[0]!.text}`
-    : `${tr('Please carry out these suggestions:', 'Bitte setze diese Vorschläge um:')}\n${picked.map(s => `- ${s.text}`).join('\n')}`
+const short = (s: string, max: number): string => {
+  const one = [...s.slice(0, max * 8).replace(/[\s\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}]+/gu, ' ').trim()]
+  return one.length > max ? `${one.slice(0, max - 1).join('')}…` : one.join('')
+}
 
-/** After this long without a sign, a session Orca lists no agent for is over. */
-const SILENT = 10 * 60_000
+const describeInput = (input: unknown): string => {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return ''
+  const o = input as Record<string, unknown>
+  const str = (k: string): string => (typeof o[k] === 'string' ? (o[k] as string) : '')
+  const path = str('file_path') || str('path') || str('Path') || str('notebook_path')
+  if (path) return short(path.split(/[\\/]/).slice(-2).join('/'), 90)
+  return short(['toolSummary', 'description', 'command', 'CommandLine', 'cmd', 'pattern', 'query', 'url', 'title'].map(str).find(Boolean) ?? '', 90)
+}
 
-/** A Claude that was killed writes no end: its turn, and its agents, would run on for ever. */
+const isErrorOutput = (output: unknown): boolean => {
+  if (!output || typeof output !== 'object' || Array.isArray(output)) return false
+  const o = output as Record<string, unknown>
+  return o.isError === true || o.is_error === true || Boolean(o.error)
+}
+
+const isObject = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x)
+
+/** An agent that was killed writes no end: its turn, and its agents, would run on for ever. */
 export const settled = (state: SessionState, agent: Pick<OrcaAgent, 'state' | 'stateStartedAt'> | undefined, now: number): SessionState => {
   const { status, calls, agents } = state
-  const heardAt = Math.max(status.turnStartedAt, status.turnEndedAt ?? 0, ...calls.map(c => c.endedAt ?? c.startedAt), ...agents.map(a => a.percentAt ?? a.startedAt))
+  const heardAt = Math.max(
+    status.turnStartedAt,
+    status.turnEndedAt ?? 0,
+    ...calls.map(c => c.endedAt ?? c.startedAt),
+    ...agents.map(a => a.endedAt ?? a.startedAt),
+  )
   const isGone = !agent && now - heardAt > SILENT
   const isInTurn = status.turnStartedAt > 0 && status.turnEndedAt === undefined
   // The transcript can be a moment behind Orca, which hears of the end first.
@@ -53,21 +87,83 @@ export const settled = (state: SessionState, agent: Pick<OrcaAgent, 'state' | 's
     ...state,
     status: isOver ? { ...status, phase: 'bereit', turnEndedAt: Math.max(heardAt, agent?.stateStartedAt ?? 0), outcome: 'abgebrochen' } : status,
     calls: calls.map(c => (c.state === 'läuft' && (isGone || c.agentId === undefined) ? { ...c, state: 'fehler', endedAt: heardAt } : c)),
+    // What it left running went with it.
+    jobs: isGone ? [] : state.jobs,
     agents: isGone ? agents.map(a => (a.state === 'läuft' ? { ...a, state: 'fehler', endedAt: heardAt } : a)) : agents,
   }
 }
 
 /** What a round found, for the next one to compare with. */
-type Look = Pick<Status, 'turnStartedAt' | 'turnEndedAt' | 'outcome'> & { isAsking: boolean; isBusy: boolean; done: Set<string> }
+type Look = Pick<Status, 'turnStartedAt' | 'turnEndedAt' | 'outcome'> & {
+  isAsking: boolean
+  asking?: Set<string>
+  isBusy: boolean
+  done: Set<string>
+}
 
 /** The tone for what is new since the last look. What the first one finds is history. */
 export const toneFor = (last: Look | undefined, now: Look): 'ask' | 'done' | undefined => {
   if (!last) return undefined
-  if (now.isAsking && !last.isAsking) return 'ask'
+  const newlyAsking = now.asking
+    ? [...now.asking].some(id => !last.asking?.has(id))
+    : now.isAsking && !last.isAsking
+  if (newlyAsking) return 'ask'
   // With helpers still at work it is not over yet.
   if (now.turnEndedAt === undefined || now.turnEndedAt === last.turnEndedAt || now.isBusy || now.outcome === 'abgebrochen') return undefined
   return now.turnEndedAt - now.turnStartedAt >= QUICK ? 'done' : undefined
 }
+
+/** Answers popup requests from the shared panel handler table plus the allowed storage keys. */
+export const makeAnswer = (
+  handlers: Record<string, (input: any) => unknown>,
+  storage: Pick<OrcaWorkerApi['storage'], 'get' | 'set'>,
+): ((name: string, input: unknown) => Promise<unknown>) => async (name, input) => {
+  if (name === 'storage.get') {
+    const key = isObject(input) && typeof input.key === 'string' ? input.key : ''
+    if (!STORAGE_KEYS.has(key)) throw new Error(`Unknown storage key: ${key}`)
+    return { value: (await storage.get(key)) ?? null }
+  }
+  if (name === 'storage.set') {
+    const key = isObject(input) && typeof input.key === 'string' ? input.key : ''
+    if (!STORAGE_KEYS.has(key) || !isObject(input) || !('value' in input)) throw new Error(`Unknown storage key: ${key}`)
+    await storage.set(key, input.value as JsonValue)
+    return { ok: true }
+  }
+  if (!Object.prototype.hasOwnProperty.call(handlers, name)) throw new Error(`Unknown request: ${name}`)
+  return await handlers[name]!(input)
+}
+
+const sortAgents = (a: OrcaAgent, b: OrcaAgent): number =>
+  rankOf(a.agent) - rankOf(b.agent) || Number(b.state !== 'done') - Number(a.state !== 'done') || b.stateStartedAt - a.stateStartedAt
+
+const pickMain = (listed: OrcaAgent[], currentKey: string): OrcaAgent | undefined => {
+  if (!listed.length) return undefined
+  const kept = currentKey ? listed.find(a => agentKey(a) === currentKey) : undefined
+  if (kept) {
+    if (kept.state !== 'done') return kept
+    const working = listed.filter(a => a.agent === kept.agent && a.state !== 'done').sort((a, b) => b.stateStartedAt - a.stateStartedAt)
+    return working[0] ?? kept
+  }
+  return [...listed].sort(sortAgents)[0]
+}
+
+const stateAsking = (s: SessionState, a: OrcaAgent | undefined): Status => {
+  const isInTurn = s.status.turnStartedAt > 0 && s.status.turnEndedAt === undefined
+  return isAsking(a) && isInTurn ? { ...s.status, phase: 'freigabe' } : s.status
+}
+
+const isStateAsking = (status: Status, calls: Call[]): boolean =>
+  status.phase === 'freigabe' || calls.some(c => c.tool === 'AskUserQuestion' && c.state === 'läuft')
+
+const capMap = <K, V>(map: Map<K, V>, max: number): void => {
+  while (map.size > max) {
+    const first = map.keys().next().value
+    if (first === undefined) break
+    map.delete(first)
+  }
+}
+
+const utf8Bytes = new TextEncoder()
 
 let stop: (() => Promise<void>) | undefined
 
@@ -90,7 +186,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   const root = pluginRoot(log)
   const photos = createPhotos(root, log)
-  const readUsage = watched(usageIn, [])
+  const machine = createMachine()
   const readRoadmap = watched(roadmapIn, null)
 
   // --- what is kept --------------------------------------------------------
@@ -98,8 +194,6 @@ export default function activate(orca: OrcaWorkerApi): void {
   let language: Snapshot['language'] = 'auto'
   let chimes = true
   let typical: Record<string, number[]> = {}
-  let removed: string[] = []
-  const picked = new Set<string>()
 
   const loadLanguage = async (): Promise<void> => {
     const wanted = languageIn(await attempt(() => orca.settings.get('language')))
@@ -110,16 +204,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     await loadLanguage()
     chimes = (await attempt(() => orca.storage.get('chimes'))) !== false
     typical = durationsIn(await attempt(() => orca.storage.get('durations')))
-    const ids = await attempt(() => orca.storage.get('removed'))
-    removed = Array.isArray(ids) ? ids.filter((x): x is string => typeof x === 'string') : []
   })()
-
-  const remove = (ids: string[]): void => {
-    if (!ids.length) return
-    removed = [...removed, ...ids].slice(-200)
-    for (const id of ids) picked.delete(id)
-    void attempt(() => orca.storage.set('removed', removed))
-  }
 
   // --- the tones -----------------------------------------------------------
 
@@ -127,70 +212,249 @@ export default function activate(orca: OrcaWorkerApi): void {
   const chime = (what: 'done' | 'ask'): void => {
     if (!chimes || !root || Date.now() - rangAt < 3000) return
     rangAt = Date.now()
-    void attempt(() => play(join(root, 'sounds', `${what}.wav`)))
+    void attempt(() => play(root, what))
   }
 
-  // --- which session -------------------------------------------------------
+  // --- hooks and events memory ---------------------------------------------
+
+  // Pane keys from `agent.status.changed`, keyed by terminalId and sessionId.
+  const paneKeys = new Map<string, string>()
+  const hookCalls = new Map<string, Call[]>()
+  let hookSeq = 0
+
+  const observe = (event: { terminalId?: string; tool: string; input: unknown; callId?: string; output?: unknown }): void => {
+    try {
+      const terminalId = event.terminalId
+      if (!terminalId) return
+      const now = Date.now()
+      const list = hookCalls.get(terminalId) ?? []
+      list.push({
+        id: event.callId || `h-${++hookSeq}`,
+        tool: typeof event.tool === 'string' ? event.tool : '',
+        detail: describeInput(event.input),
+        startedAt: now,
+        endedAt: now,
+        state: isErrorOutput(event.output) ? 'fehler' : 'ok',
+      })
+      hookCalls.set(terminalId, list.slice(-PEER_CALLS))
+      capMap(hookCalls, 100)
+    } catch {
+      // Observe only: never fail a hook.
+    }
+  }
+
+  // --- workspace and tracked agents ----------------------------------------
 
   let context: { workspaceId?: string; branch: string; displayName: string } | null | undefined
   let workspace: { id: string; path: string } | undefined
-  let agent: OrcaAgent | undefined
-  let session: Session | undefined
-  let state: ReturnType<Session['state']> | undefined
+  let listed: OrcaAgent[] = []
+  let mainKey = ''
+  let mainAgent: OrcaAgent | undefined
+  let peerAgents: OrcaAgent[] = []
+  const tails = new Map<string, Session>()
+  const states = new Map<string, SessionState>()
+  const turnStarts = new Map<string, number>()
+  let before: Look | undefined
   let isStale = true
   let refreshedAt = 0
+
+  const resetWorkspace = (): void => {
+    workspace = mainAgent = undefined
+    listed = []
+    peerAgents = []
+    mainKey = ''
+    tails.clear()
+    states.clear()
+    turnStarts.clear()
+    before = undefined
+  }
+
+  const paneKeyOf = (a: OrcaAgent): string | undefined =>
+    (a.terminalId ? paneKeys.get(`t:${a.terminalId}`) : undefined) ??
+    (a.sessionId ? paneKeys.get(`s:${a.sessionId}`) : undefined)
+
+  const findPathFor = async (a: OrcaAgent, isMain: boolean): Promise<{ path: string; kind: SessionKind } | null> => {
+    if (!workspace) return null
+    if (a.agent === 'claude') {
+      if (a.sessionId) {
+        const path = await findTranscript(workspace.path, a.sessionId)
+        return path ? { path, kind: 'claude' } : null
+      }
+      // Fall back to the workspace's newest transcript only when no other Claude is listed.
+      if (isMain && !listed.some(x => x !== a && x.agent === 'claude')) {
+        const path = await findTranscript(workspace.path, undefined)
+        return path ? { path, kind: 'claude' } : null
+      }
+      return null
+    }
+    if (a.agent === 'antigravity') {
+      const path = await findAntigravity(a.sessionId, paneKeyOf(a))
+      return path ? { path, kind: 'antigravity' } : null
+    }
+    return null
+  }
+
+  const syncTail = (key: string, found: { path: string; kind: SessionKind } | null): void => {
+    const existing = tails.get(key)
+    if (found && existing?.path === found.path && existing.kind === found.kind) return
+    if (found) tails.set(key, openSession(found.path, found.kind))
+    else tails.delete(key)
+    states.delete(key)
+    if (key === mainKey || key === FALLBACK_KEY) before = undefined
+  }
 
   const refresh = async (): Promise<void> => {
     isStale = false
     refreshedAt = Date.now()
-    context ??= await attempt(() => orca.host.call('workspace.readContext'))
-    const id = context?.workspaceId
-    if (!context || !id) {
-      workspace = agent = undefined
-    } else if (workspace?.id !== id) {
-      workspace = agent = undefined
-      const { displayName, branch } = context
+    if (context === undefined) context = await attempt(() => orca.host.call('workspace.readContext'))
+    const seenContext = context
+    const id = seenContext?.workspaceId
+    if (!seenContext || !id) {
+      resetWorkspace()
+      return
+    }
+    if (workspace?.id !== id) {
+      resetWorkspace()
+      const { displayName, branch } = seenContext
       const all = (await attempt(() => orca.host.call('workspace.list')))?.workspaces ?? []
+      if (context !== seenContext) return
       const named = all.filter(w => w.name === displayName && (w.branch ?? '') === branch)
       // The ids are of one form in the Orca versions known; where they are not, a name that is there once will do.
       const found = all.find(w => w.id === id) ?? (named.length === 1 ? named[0] : undefined)
       if (found && (found.hostId === null || found.hostId === 'local') && !/^[\\/]{2}wsl/i.test(found.path)) workspace = { id, path: found.path }
     }
-    if (workspace) {
-      const listed = await attempt(() => listAgents(orca, id!))
-      // Unreachable for once, Orca is not taken to have none.
-      if (listed)
-        agent = listed
-          .filter(a => a.agent === 'claude')
-          .sort((a, b) => Number(b.state !== 'done') - Number(a.state !== 'done') || b.stateStartedAt - a.stateStartedAt)[0]
+    if (!workspace) return
+    const nextListed = await attempt(() => listAgents(orca, id))
+    if (context !== seenContext) return
+    // Unreachable for once, Orca is not taken to have none.
+    if (nextListed) listed = nextListed
+
+    const now = Date.now()
+    const nextMain = pickMain(listed, mainKey)
+    const nextMainKey = nextMain ? agentKey(nextMain) : ''
+    if (nextMainKey !== mainKey) before = undefined
+    mainAgent = nextMain
+    mainKey = nextMainKey
+    peerAgents = listed
+      .filter(a => a !== nextMain && (a.state !== 'done' || now - a.stateStartedAt <= SILENT))
+      .sort(sortAgents)
+      .slice(0, MAX_PEERS)
+
+    const activeKeys = new Set<string>()
+    if (mainAgent) {
+      activeKeys.add(mainKey)
+      syncTail(mainKey, await findPathFor(mainAgent, true))
+      if (context !== seenContext) return
+    } else if (!listed.length) {
+      const fallback = await findTranscript(workspace.path, undefined)
+      if (context !== seenContext) return
+      if (fallback) {
+        activeKeys.add(FALLBACK_KEY)
+        syncTail(FALLBACK_KEY, { path: fallback, kind: 'claude' })
+      }
     }
-    const path = workspace && (await findTranscript(workspace.path, agent?.sessionId))
-    if (path !== session?.path) open(path)
+    for (const peer of peerAgents) {
+      const key = agentKey(peer)
+      activeKeys.add(key)
+      syncTail(key, await findPathFor(peer, false))
+      if (context !== seenContext) return
+    }
+    for (const key of [...tails.keys()]) {
+      if (!activeKeys.has(key)) {
+        tails.delete(key)
+        states.delete(key)
+      }
+    }
+    for (const key of [...turnStarts.keys()]) if (!activeKeys.has(key)) turnStarts.delete(key)
   }
 
-  // --- what happened since the last look -----------------------------------
+  // --- synthesizing state for agents without a readable transcript ---------
 
-  let before: Look | undefined
+  const syntheticState = (key: string, a: OrcaAgent): SessionState => {
+    const rawCalls = a.terminalId ? (hookCalls.get(a.terminalId) ?? []) : []
+    const calls =
+      a.state === 'done'
+        ? rawCalls.map(c => (c.state === 'läuft' ? { ...c, state: 'ok' as const, endedAt: Math.max(c.startedAt, a.stateStartedAt) } : { ...c }))
+        : rawCalls.map(c => ({ ...c }))
+    if (a.state !== 'done' && !turnStarts.has(key)) turnStarts.set(key, a.stateStartedAt)
+    const started = turnStarts.get(key) ?? a.stateStartedAt
+    const prompt = a.task?.title || a.title || ''
+    const status: Status =
+      a.state === 'done'
+        ? { phase: 'bereit', prompt, turnStartedAt: Math.min(started, a.stateStartedAt), turnEndedAt: a.stateStartedAt, calls: calls.length, outcome: 'fertig' }
+        : { phase: isAsking(a) ? 'freigabe' : 'tool', prompt, turnStartedAt: started, calls: calls.length, outcome: '' }
+    if (a.state === 'done') turnStarts.delete(key)
+    return { status, calls, jobs: [], plan: [], agents: [], model: '', written: { total: 0, recent: [] } }
+  }
 
-  const open = (path: string | null | undefined): void => {
-    session = path ? openSession(path) : undefined
-    state = before = undefined
+  const readTail = async (key: string, a: OrcaAgent | undefined, now: number): Promise<void> => {
+    const s = tails.get(key)
+    if (!s) {
+      if (a) states.set(key, syntheticState(key, a))
+      else states.delete(key)
+      return
+    }
+    let current = s
+    if (!(await current.read())) {
+      current = openSession(current.path, current.kind)
+      tails.set(key, current)
+      if (key === mainKey || key === FALLBACK_KEY) before = undefined
+      await current.read()
+    }
+    states.set(key, settled(current.state(), a, now))
+  }
+
+  const activeMainKey = (): string => (mainAgent ? mainKey : tails.has(FALLBACK_KEY) ? FALLBACK_KEY : '')
+  const mainState = (): SessionState | undefined => {
+    const key = activeMainKey()
+    return key ? states.get(key) : undefined
   }
 
   const statusNow = (): Status => {
-    if (!state) return IDLE
-    const isInTurn = state.status.turnStartedAt > 0 && state.status.turnEndedAt === undefined
-    return isAsking(agent) && isInTurn ? { ...state.status, phase: 'freigabe' } : state.status
+    const st = mainState()
+    if (!st) return IDLE
+    return mainAgent && tails.has(mainKey) ? stateAsking(st, mainAgent) : st.status
   }
 
+  const peersNow = (): Peer[] =>
+    peerAgents.flatMap(a => {
+      const key = agentKey(a)
+      const st = states.get(key)
+      if (!st) return []
+      return [
+        {
+          id: key,
+          agent: a.agent ?? '',
+          title: a.title ?? a.task?.title ?? '',
+          model: st.model,
+          status: tails.has(key) ? stateAsking(st, a) : st.status,
+          calls: st.calls.slice(-PEER_CALLS),
+          jobs: st.jobs,
+          plan: st.plan,
+          agents: st.agents.slice(-30),
+        },
+      ]
+    })
+
+  // --- what happened since the last look -----------------------------------
+
   const compare = (): void => {
-    if (!state) return
+    const st = mainState()
+    if (!st) {
+      before = undefined
+      return
+    }
     const status = statusNow()
+    const peers = peersNow()
     const { turnStartedAt, turnEndedAt, outcome } = status
-    const finished = state.agents.filter(a => a.state === 'fertig' && a.endedAt !== undefined)
+    const finished = st.agents.filter(a => a.state === 'fertig' && a.endedAt !== undefined)
+    const asking = new Set<string>()
+    if (isStateAsking(status, st.calls)) asking.add(activeMainKey() || 'main')
+    for (const p of peers) if (isStateAsking(p.status, p.calls)) asking.add(p.id)
     const now: Look = {
-      isAsking: status.phase === 'freigabe' || state.calls.some(c => c.tool === 'AskUserQuestion' && c.state === 'läuft'),
-      isBusy: state.agents.some(a => a.state === 'läuft'),
+      isAsking: asking.size > 0,
+      asking,
+      isBusy: st.agents.some(a => a.state === 'läuft'),
       turnStartedAt,
       turnEndedAt,
       outcome,
@@ -209,64 +473,99 @@ export default function activate(orca: OrcaWorkerApi): void {
     void attempt(() => orca.storage.set('durations', typical))
   }
 
-  // --- what the panel is told ----------------------------------------------
+  // --- what the panel and popup are told -----------------------------------
 
-  let limits: Snapshot['limits'] = []
   let roadmap: Snapshot['roadmap'] = null
 
-  // Cut before those taken are left out, or older ones would come up in their place.
-  const suggestions = (): Suggestion[] =>
-    (state?.suggestions ?? []).slice(-12).filter(s => !removed.includes(s.id)).map(s => ({ ...s, isPicked: picked.has(s.id) }))
+  const snapshot = (): Snapshot => {
+    const st = mainState()
+    const peers = peersNow()
+    return {
+      now: Date.now(),
+      language,
+      hasSession: st !== undefined,
+      agent: mainAgent?.agent ?? (st ? 'claude' : ''),
+      peers,
+      model: st?.model ?? '',
+      status: statusNow(),
+      calls: st?.calls.slice(-100) ?? [],
+      jobs: st?.jobs ?? [],
+      plan: st?.plan ?? [],
+      agents: st?.agents.slice(-30) ?? [],
+      typical,
+      roadmap,
+      photos: photos.list(),
+      chimes,
+    }
+  }
 
-  const snapshot = (): Snapshot => ({
-    now: Date.now(),
-    language,
-    hasSession: state !== undefined,
-    model: state?.model ?? '',
-    status: statusNow(),
-    calls: state?.calls.slice(-100) ?? [],
-    plan: state?.plan ?? [],
-    agents: state?.agents.slice(-30) ?? [],
-    suggestions: suggestions(),
-    typical,
-    limits,
-    roadmap,
-    photos: photos.list(),
-    chimes,
-  })
+  const bounded = (s: Snapshot): Snapshot => {
+    if (utf8Bytes.encode(JSON.stringify(s)).length <= MAX_POST_BYTES) return s
+    const trimmed = { ...s, calls: s.calls.slice(-40), peers: s.peers.map(p => ({ ...p, calls: p.calls.slice(-5), agents: p.agents.slice(-10) })) }
+    if (utf8Bytes.encode(JSON.stringify(trimmed)).length <= MAX_POST_BYTES) return trimmed
+    return { ...trimmed, calls: trimmed.calls.slice(-10), peers: trimmed.peers.map(p => ({ ...p, calls: [], plan: p.plan.slice(-10) })) }
+  }
+
+  let popup: Popup = NOOP_POPUP
 
   let posted = ''
   let postedAt = 0
   const post = (): void => {
-    const all = snapshot()
+    const all = bounded(snapshot())
     const { now, ...rest } = all
     const text = JSON.stringify(rest)
     // A clock is drawn for the next REDRAW alone, and who has celebrated is to leave.
-    const isRunning = all.status.phase !== 'bereit' || all.agents.some(a => a.state === 'läuft')
-    const hasCelebrated = all.agents.some(a => isLingering(a, postedAt) && !isLingering(a, now))
+    const isRunning =
+      all.status.phase !== 'bereit' ||
+      all.agents.some(a => a.state === 'läuft') ||
+      all.peers.some(p => p.status.phase !== 'bereit' || p.agents.some(a => a.state === 'läuft'))
+    const hasCelebrated =
+      all.agents.some(a => isLingering(a, postedAt) && !isLingering(a, now)) ||
+      all.peers.some(p => p.agents.some(a => isLingering(a, postedAt) && !isLingering(a, now)))
     if (text === posted && !(isRunning && now - postedAt >= REDRAW) && !hasCelebrated) return
     posted = text
     postedAt = now
     orca.panels.post('snapshot.changed', all)
+    popup.receive(all)
+  }
+
+  let live = ''
+  const postLive = (): void => {
+    const written = [activeMainKey(), ...peerAgents.map(agentKey)].flatMap(key => states.get(key)?.written ?? [])
+    const { used, ...rest } = machine()
+    // To a tenth of a gigabyte, as it is shown: what looks the same is not sent.
+    const now = { ...rest, used: Math.round(used / 2 ** 30 * 10) / 10 * 2 ** 30, ...paceOf(written, Date.now()) }
+    const text = JSON.stringify(now)
+    if (text === live) return
+    live = text
+    orca.panels.post('live.changed', now)
+    popup.live(now)
   }
 
   let shown = ''
   const showPhase = async (): Promise<void> => {
-    const { status, plan, calls, agents, hasSession } = snapshot()
-    const running = agents.filter(a => a.state === 'läuft').length
+    const { status, plan, calls, jobs, agents, peers, hasSession } = snapshot()
+    const running =
+      agents.filter(a => a.state === 'läuft').length +
+      peers.reduce((n, p) => n + (p.status.phase !== 'bereit' ? 1 : 0) + p.agents.filter(a => a.state === 'läuft').length, 0)
+    const anyAsking = status.phase === 'freigabe' || peers.some(p => p.status.phase === 'freigabe')
+    const phase = anyAsking ? 'freigabe' : status.phase
     const steps = plan.filter(s => !s.isPast)
+    const doing = rowsOf(status, plan, calls.filter(c => c.state === 'läuft'), agents, typical, Date.now(), undefined, '', '', jobs)[0]!.doing
+    const hint = isWindows ? tr('Click for the popup', 'Klick öffnet das Popup') : ''
+    const tooltip = [doing.slice(0, 256 - hint.length - 3), hint].filter(Boolean).join(' · ') || 'AgentCenter'
     const item = !hasSession
       ? { id: 'phase', visible: false }
       : {
           id: 'phase',
           visible: true,
           text: [
-            labelOf(status.phase),
+            labelOf(phase),
             running && `${running} ${running === 1 ? tr('agent', 'Agent') : tr('agents', 'Agenten')}`,
             steps.length && `${steps.filter(s => s.status === 'completed').length}/${steps.length}`,
           ].filter(Boolean).join(' · ').slice(0, 64),
-          tone: status.phase === 'freigabe' ? ('warning' as const) : status.phase !== 'bereit' || running ? ('accent' as const) : ('neutral' as const),
-          tooltip: rowsOf(status, plan, calls.filter(c => c.state === 'läuft'), agents, typical, Date.now())[0]!.doing.slice(0, 256),
+          tone: anyAsking ? ('warning' as const) : status.phase !== 'bereit' || running ? ('accent' as const) : ('neutral' as const),
+          tooltip,
         }
     const text = JSON.stringify(item)
     if (text !== shown && (await attempt(() => orca.host.call('statusBar.update', item)))) shown = text
@@ -278,19 +577,18 @@ export default function activate(orca: OrcaWorkerApi): void {
   const round = async (): Promise<void> => {
     await loaded
     if (isStale || Date.now() - refreshedAt >= REFRESH) await refresh()
-    if (session) {
-      if (!(await session.read())) {
-        open(session.path)
-        await session.read()
-      }
-      state = settled(session.state(), agent, Date.now())
-      compare()
-    }
-    limits = (await attempt(() => readUsage([usageFile()]))) ?? []
+    const now = Date.now()
+    const key = activeMainKey()
+    if (key) await readTail(key, mainAgent, now)
+    for (const peer of peerAgents) await readTail(agentKey(peer), peer, now)
+    compare()
+
     const path = workspace?.path
     roadmap = path ? ((await attempt(() => readRoadmap(FILES.map(f => join(path, f))))) ?? null) : null
     if (isStopped) return
-    photos.watch(path)
+    // Background commands do not count: a server may run all day.
+    const isBusy = [...states.values()].some(s => s.status.phase !== 'bereit' || s.agents.some(a => a.state === 'läuft'))
+    photos.watch(path, isBusy)
     post()
     await showPhase()
   }
@@ -302,14 +600,6 @@ export default function activate(orca: OrcaWorkerApi): void {
     isStale = true
     await tick()
   }
-  const timer = setInterval(tick, POLL)
-  void tick()
-  stop = async () => {
-    isStopped = true
-    clearInterval(timer)
-    photos.watch(undefined)
-    await running
-  }
 
   // --- what Orca says ------------------------------------------------------
 
@@ -317,81 +607,86 @@ export default function activate(orca: OrcaWorkerApi): void {
     context = e.context
     isStale = true
   })
-  orca.events.on('agent.status.changed', () => {
+  orca.events.on('agent.status.changed', e => {
+    if (e.paneKey) {
+      if (e.terminalId) paneKeys.set(`t:${e.terminalId}`, e.paneKey)
+      if (e.sessionId) paneKeys.set(`s:${e.sessionId}`, e.paneKey)
+      capMap(paneKeys, 200)
+    }
     isStale = true
   })
   orca.settings.onDidChange(({ key }) => {
     if (key === 'language') void loadLanguage()
   })
 
-  orca.hooks.on('agent.tool.before', (event, next) => {
-    const input = event.input
-    if (event.agent !== 'claude' || (event.tool !== 'Agent' && event.tool !== 'Task')) return
-    if (!input || typeof input !== 'object' || Array.isArray(input)) return
-    const { prompt, resume } = input as Record<string, unknown>
-    // A resumed agent has its task already.
-    if (typeof prompt !== 'string' || resume !== undefined || prompt.includes(BRIEFED)) return
-    return next({ ...event, input: { ...input, prompt: prompt + brief() } })
-  })
+  // Only what is over: for the hook before a call Orca would let every agent wait.
+  orca.hooks.on('agent.tool.after', observe)
 
-  // --- what the panel asks -------------------------------------------------
+  // --- what the panel and popup ask ----------------------------------------
 
   // Typed, not sent: the person reads it once more.
   const type = async (raw: string): Promise<{ typed: boolean; text: string }> => {
     const text = typable(raw)
     if (!text) return { typed: false, text }
     await lookAgain()
-    const terminalId = agent?.terminalId
+    const terminalId = mainAgent?.terminalId
+    const st = mainState()
     // While a question is open, a digit in the text would answer it.
-    if (!terminalId || isAsking(agent) || before?.isAsking) return { typed: false, text }
+    if (!terminalId || isAsking(mainAgent) || (st && isStateAsking(statusNow(), st.calls))) return { typed: false, text }
     const sent = await attempt(() => orca.host.call('terminal.sendText', { terminalId, text, enter: false }))
     return { typed: sent?.accepted === true, text }
   }
 
-  orca.panels.handle('snapshot.get', async () => {
-    await lookAgain()
-    return snapshot()
-  })
-  orca.panels.handle('photo.get', input => ({ data: photos.data(String(input?.key)) }))
-  orca.panels.handle('photo.open', async input => {
-    const photo = photos.list().find(p => keyOf(p) === input?.key)
-    return { ok: photo !== undefined && (await openFile(photo.path)) }
-  })
-  orca.panels.handle('chimes.toggle', async () => {
-    await loaded
-    chimes = !chimes
-    await attempt(() => orca.storage.set('chimes', chimes))
-    if (chimes) {
-      rangAt = 0
-      chime('done')
-    }
-    post()
-    return { chimes }
-  })
-  orca.panels.handle('suggestions.pick', input => {
-    const known = suggestions().find(s => s.id === input?.id)
-    if (!known) return { ok: false }
-    if (!picked.delete(known.id)) picked.add(known.id)
-    post()
-    return { ok: true }
-  })
-  orca.panels.handle('suggestions.clear', () => {
-    remove(suggestions().map(s => s.id))
-    post()
-    return { ok: true }
-  })
-  orca.panels.handle('suggestions.take', async () => {
-    const chosen = suggestions().filter(s => s.isPicked)
-    if (!chosen.length) return { typed: false, text: '' }
-    // Typed or handed back, the person has them either way; gone at once, a second click finds none.
-    remove(chosen.map(s => s.id))
-    post()
-    return type(takeText(chosen))
-  })
-  orca.panels.handle('roadmap.approve', () => {
-    const waiting = waitingIn(roadmap)
-    return waiting ? type(acceptText(waiting)) : { typed: false, text: '' }
-  })
+  const handlers: {
+    [K in keyof PluginRequests]: (input: PluginRequests[K]['input']) => PluginRequests[K]['output'] | Promise<PluginRequests[K]['output']>
+  } = {
+    'snapshot.get': async () => {
+      await lookAgain()
+      return snapshot()
+    },
+    'photo.get': input => ({ data: photos.data(String(input?.key)) }),
+    'photo.open': async input => {
+      const all = photos.list()
+      const index = all.findIndex(p => keyOf(p) === input?.key)
+      return { ok: index >= 0 && (await openPicture(root, all.map(p => p.path), index)) }
+    },
+    'chimes.toggle': async () => {
+      await loaded
+      chimes = !chimes
+      await attempt(() => orca.storage.set('chimes', chimes))
+      if (chimes) {
+        rangAt = 0
+        chime('done')
+      }
+      post()
+      return { chimes }
+    },
+    'roadmap.approve': () => {
+      const waiting = waitingIn(roadmap)
+      return waiting ? type(acceptText(waiting)) : { typed: false, text: '' }
+    },
+  }
+
+  for (const name of Object.keys(handlers) as (keyof PluginRequests)[]) {
+    orca.panels.handle(name, handlers[name] as never)
+  }
+
+  const answer = makeAnswer(handlers as Record<string, (input: any) => unknown>, orca.storage)
+  if (isWindows) popup = createPopup(root, answer, log)
+  // Orca lists a command on every system, so elsewhere it is there and does nothing.
+  orca.commands.register('popup', () => popup.toggle())
+
+  const timer = setInterval(tick, POLL)
+  const liveTimer = setInterval(postLive, 3000)
+  void tick().then(postLive)
+  stop = async () => {
+    isStopped = true
+    clearInterval(timer)
+    clearInterval(liveTimer)
+    photos.watch(undefined)
+    await running
+    await attempt(() => popup.close())
+  }
 }
 
 export async function deactivate(): Promise<void> {

@@ -1,4 +1,4 @@
-# The Mac's photo.ps1: finds the newest pictures of the project and writes each, made small, as one line of output:
+# The Mac's windows/pictures.cs: finds the newest pictures of the project and writes each, made small, as one line of output:
 #   BILD <tab> path <tab> time in ms <tab> width <tab> height <tab> JPEG as base64
 # and then, whenever it changed, which ones there are, the newest first:
 #   LISTE <tab> path|time <tab> path|time ...

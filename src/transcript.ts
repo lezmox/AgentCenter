@@ -1,11 +1,14 @@
 // What a session is doing, read from Claude Code's transcripts: fed line by line, no files and no clock of its own.
 // The files of the main conversation and of its agents arrive in any order, so an agent's ends and new starts are
 // weighed by their own times, not by when they are read.
-import type { Agent, Call, Status, Step, Suggestion } from './types'
-import { nameOfAgent, nextNr, progressIn, reportIn, roleOf, stampSteps, suggestionsIn } from './agents'
+import type { Agent, Call, Job, Status, Step } from './types'
+import { nextNr, reportIn, roleOf, stampSteps } from './agents'
 import { isBookkeeping, nameOf } from './draw'
+import { createMeter } from './live'
+import type { Written } from './live'
+import { pointsIn, saidIn } from './points'
 
-export type SessionState = { status: Status; calls: Call[]; plan: Step[]; agents: Agent[]; suggestions: Suggestion[]; model: string }
+export type SessionState = { status: Status; calls: Call[]; jobs: Job[]; plan: Step[]; agents: Agent[]; model: string; written: Written }
 export type Transcript = {
   /** One line of `<projects>/<slug>/<sessionId>.jsonl`. */
   main(line: string): void
@@ -45,10 +48,12 @@ type Run = {
 }
 
 const CALLS = 100
+const JOBS = 20
 const AGENTS = 30
 const OUTCOME: Record<string, string> = {
   end_turn: 'fertig', stop_sequence: 'fertig', max_tokens: 'fertig', model_context_window_exceeded: 'fertig', refusal: 'abgelehnt',
 }
+// Old transcripts still hold the brief an earlier version added to subagent tasks.
 const BRIEF = "\n\n---\n(Added by the user's own AgentCenter panel"
 const INTERRUPTED = '[Request interrupted by user'
 // What the app itself runs, such as /compact: no turn follows. A command for the model has `<command-message>` first.
@@ -142,11 +147,13 @@ export const createTranscript = (): Transcript => {
   let status: Status = { phase: 'bereit', prompt: '', turnStartedAt: 0, calls: 0, outcome: '' }
   let calls: Call[] = []
   let plan: Step[] = []
-  let suggestions: Suggestion[] = []
+  let planFromPoints = false
   let model = ''
   let messageId: unknown
   let taskAt = 0
   const open = new Map<string, { call: Call; input: Json }>()
+  // Background commands launched by the main conversation, by their task id.
+  const jobs = new Map<string, Job>()
   // The steps made with TaskCreate, by the number the tool gave them.
   const tasks = new Map<string, string>()
   // By the call that spawned them, in that order; and by their own id, once that is known.
@@ -156,6 +163,10 @@ export const createTranscript = (): Transcript => {
   const links = new Map<string, string>()
   // What agents wrote whose spawning call has not been read yet.
   const early = new Map<string, Entry[]>()
+  const meter = createMeter()
+  const count = ({ type, at, message }: Entry): void => {
+    if (type === 'assistant') meter.hear(message.id, at, objectOf(message.usage).output_tokens)
+  }
 
   const agentsNow = (): Agent[] => [...runs.values()].map(r => r.agent)
 
@@ -171,6 +182,21 @@ export const createTranscript = (): Transcript => {
     plan = stampSteps(before, next, at)
     if (isNew && !before.some(x => plan.some(y => y.content === x.content))) status.stepsBefore = doneIn(plan)
     if (doneIn(plan) !== doneIn(before)) status.stepAt = at
+  }
+
+  const dropPointsPlan = (): void => {
+    if (!planFromPoints) return
+    plan = []
+    planFromPoints = false
+  }
+
+  const applyPoints = (raw: string, at: number): void => {
+    if (!planFromPoints && plan.some(x => !x.isPast)) return
+    const next = pointsIn(raw)
+    if (!next.length) return
+    if (!planFromPoints) plan = []
+    planFromPoints = true
+    setPlan(next, at, true)
   }
 
   // --- agents ----------------------------------------------------------------
@@ -194,23 +220,12 @@ export const createTranscript = (): Transcript => {
     const { agent } = r
     if (r.endedBefore && at > r.endedBefore && at < agent.startedAt) agent.startedAt = r.starts[r.starts.length - 1] = at
     if (agent.state === 'läuft') return
-    const { endedAt = 0, percent: _percent, percentAt: _at, doing: _doing, report: _report, isPast, ...rest } = agent
+    const { endedAt = 0, said: _said, report: _report, isPast, ...rest } = agent
     if (at <= endedAt) return
     r.agent = { ...rest, ...(isPast && { nr: nextNr(agentsNow(), agent) }), startedAt: at, state: 'läuft', last: '' }
     r.starts.push(at)
     r.endedBefore = endedAt
     r.isFinished = false
-  }
-
-  const collect = ({ agent, starts }: Run, answer: string, at: number): void => {
-    // An earlier run's answer can be read after the next one began.
-    const startedAt = starts.filter(x => x <= at).at(-1) ?? agent.startedAt
-    const fresh = suggestionsIn(answer)
-      .map(s => short(s, 400))
-      .filter((s, i, all) => all.indexOf(s) === i)
-      .map((s, i): Suggestion => ({ id: `${agent.id}-${startedAt}-${i}`, text: s, from: `${nameOfAgent(agent)} · ${agent.description}`, role: agent.role ?? 'allround', isPicked: false }))
-      .filter(s => !suggestions.some(k => k.text === s.text))
-    if (fresh.length) suggestions = [...suggestions, ...fresh].slice(-12)
   }
 
   const link = (agentId: string, callId: string): void => {
@@ -253,15 +268,23 @@ export const createTranscript = (): Transcript => {
     if (known) link(known, callId)
   }
 
-  // Background agents report their end in a message of its own.
-  const hearNotice = (text: string, at: number): void => {
+  // Background agents and jobs report their end in a message of its own.
+  const hearNotice = (text: string, at: number, isMain: boolean): void => {
+    if (!text.includes('<task-notification>')) return
     for (const [, notice = ''] of text.matchAll(/<task-notification>([\s\S]*?)<\/task-notification>/g)) {
       const tag = (name: string): string => new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(notice)?.[1]?.trim() ?? ''
-      const callId = tag('tool-use-id')
-      const r = byId.get(tag('task-id')) ?? runs.get(callId)
+      const taskId = tag('task-id')
       const how = tag('status')
+      if (!how || how === 'running') continue
+      const job = isMain ? jobs.get(taskId) : undefined
+      if (job && job.state === 'läuft') {
+        Object.assign(job, { state: how === 'completed' ? 'ok' : 'fehler', endedAt: at })
+        continue
+      }
+      const callId = tag('tool-use-id')
+      const r = byId.get(taskId) ?? runs.get(callId)
       // A notice of the run before can come after the agent was woken again.
-      if (!r || !how || how === 'running' || (callId && callId !== r.callId)) continue
+      if (!r || (callId && callId !== r.callId)) continue
       finish(r, at, how === 'completed' ? 'fertig' : 'fehler', r.agent.report ? '' : tag('result'))
     }
   }
@@ -285,6 +308,7 @@ export const createTranscript = (): Transcript => {
     }
     status.phase = 'tool'
     if (!isBookkeeping(tool)) status.calls++
+    if ((tool === 'TodoWrite' && Array.isArray(input.todos)) || tool === 'mcp__ccd_turn__update_plan') dropPointsPlan()
     const next = planFrom(plan, tool, input)
     if (next !== plan) setPlan(next, at, Array.isArray(input.items ?? input.todos))
     if (tool === 'TaskUpdate') {
@@ -317,12 +341,25 @@ export const createTranscript = (): Transcript => {
       wake(woken, at)
       woken.callId = id
     }
-    if (isMain && !isError && entry?.call.tool === 'TaskCreate' && plan.length < 40) {
+    if (isMain && !isError && !e.isRejected) {
+      const jobId = !r ? str(result.backgroundTaskId) : ''
+      if (jobId && !jobs.has(jobId)) {
+        jobs.set(jobId, { id: jobId, title: entry?.call.detail ?? '', startedAt: entry?.call.startedAt ?? at, state: 'läuft' })
+        if (jobs.size > 4 * JOBS) trimJobs()
+      }
+      if (entry?.call.tool === 'TaskStop') {
+        const stopId = str(entry.input.task_id) || str(entry.input.shell_id)
+        if (stopId) jobs.delete(stopId)
+      }
+    }
+    if (isMain && !isError && entry?.call.tool === 'TaskCreate' && (planFromPoints || plan.length < 40)) {
       const content = short(str(entry.input.subject), 120)
       const number = objectOf(result.task).id ?? /#(\w+)/.exec(textOf(block.content))?.[1]
       if (content && number !== undefined) {
+        const wasPoints = planFromPoints
+        dropPointsPlan()
         tasks.set(String(number), content)
-        setPlan([...plan, { content, status: 'pending' }], at)
+        setPlan([...plan, { content, status: 'pending' }], at, wasPoints)
       }
     }
   }
@@ -344,10 +381,19 @@ export const createTranscript = (): Transcript => {
     if (isPersons) {
       taskAt = at
       for (const { agent } of runs.values()) if (agent.state !== 'läuft' && (agent.endedAt ?? 0) <= at) agent.isPast = true
-      // A finished plan goes; of an unfinished one what is left stays.
-      plan = plan.every(x => x.status === 'completed') ? [] : plan.map(x => (x.status === 'completed' ? { ...x, isPast: true } : x))
+      // A plan read from prose goes on the next prompt; of a tool plan what is left stays.
+      if (planFromPoints) dropPointsPlan()
+      else plan = plan.every(x => x.status === 'completed') ? [] : plan.map(x => (x.status === 'completed' ? { ...x, isPast: true } : x))
     }
-    status = { phase: 'wartet', prompt: short(promptIn(text), 140) || status.prompt, turnStartedAt: at, calls: 0, outcome: '', stepsBefore: doneIn(plan) }
+    status = {
+      phase: 'wartet',
+      prompt: short(promptIn(text), 140) || status.prompt,
+      ...(!isPersons && status.said && { said: status.said }),
+      turnStartedAt: at,
+      calls: 0,
+      outcome: '',
+      stepsBefore: doneIn(plan),
+    }
   }
 
   const endTurn = (at: number, outcome: string): void => {
@@ -378,8 +424,13 @@ export const createTranscript = (): Transcript => {
       }
       for (const b of e.blocks) {
         if (b.type === 'thinking' || b.type === 'redacted_thinking') status.phase = 'denkt'
-        else if (b.type === 'text') status.phase = 'schreibt'
-        else if (b.type === 'tool_use') startCall(b, at)
+        else if (b.type === 'text') {
+          status.phase = 'schreibt'
+          const raw = str(b.text)
+          const line = saidIn(raw)
+          if (line) status.said = line
+          applyPoints(raw, at)
+        } else if (b.type === 'tool_use') startCall(b, at)
       }
       const outcome = OUTCOME[str(message.stop_reason)]
       // Every line of a message carries its stop reason, so the turn is over with the first; the others follow at once.
@@ -394,7 +445,7 @@ export const createTranscript = (): Transcript => {
     }
     const isAutomatic = (e.origin !== undefined && e.origin !== 'human') || text.startsWith('<task-notification>')
     if (isAutomatic) {
-      hearNotice(text, at)
+      hearNotice(text, at, true)
       // Within a turn it is only one more thing for the model to read.
       if (e.type === 'user' ? !e.isMeta || isOver() : isOver()) startTurn(at, text, false)
     } else if (text.startsWith(INTERRUPTED)) {
@@ -422,18 +473,18 @@ export const createTranscript = (): Transcript => {
       if (!isSynthetic) r.agent.model = str(message.model) || r.agent.model
       const said = e.blocks.filter(b => b.type === 'text').map(b => str(b.text)).join('\n')
       if (said) r.said = r.said ? `${r.said}\n${said}` : said
-      const told = progressIn(said)
-      if (told && at >= r.agent.startedAt) {
-        const { agent } = r
-        if (agent.percent !== told.percent) agent.percentAt = at
-        Object.assign(agent, { percent: told.percent, doing: short(told.doing, 90) })
+      if (at >= r.agent.startedAt) {
+        for (const b of e.blocks) {
+          if (b.type !== 'text') continue
+          const line = saidIn(str(b.text))
+          if (line) r.agent.said = line
+        }
       }
       for (const b of e.blocks) if (b.type === 'tool_use') startCall(b, at, r)
       const outcome = e.isError ? 'API-Fehler' : OUTCOME[str(message.stop_reason)]
       if (!outcome || e.blocks.some(b => b.type === 'tool_use')) return
       const answer = r.handedIn ?? r.said
       finish(r, at, outcome === 'fertig' ? 'fertig' : 'fehler', answer)
-      if (outcome === 'fertig') collect(r, answer, at)
       return
     }
     const results = e.blocks.filter(b => b.type === 'tool_result')
@@ -441,7 +492,7 @@ export const createTranscript = (): Transcript => {
     if (results.length) return
     if (text.startsWith(INTERRUPTED)) finish(r, at, 'fehler')
     else {
-      hearNotice(text, at)
+      hearNotice(text, at, false)
       if (e.type !== 'user' || e.origin === undefined) return
       r.handedIn = undefined
       wake(r, at)
@@ -450,16 +501,24 @@ export const createTranscript = (): Transcript => {
 
   // By their start: an agent's calls can be read long after the main ones.
   const newest = (): Call[] => calls.sort((a, b) => a.startedAt - b.startedAt).slice(-CALLS)
+  const newestJobs = (): Job[] => [...jobs.values()].sort((a, b) => a.startedAt - b.startedAt).slice(-JOBS)
+  const trimJobs = (): void => {
+    const keep = newestJobs()
+    jobs.clear()
+    for (const j of keep) jobs.set(j.id, j)
+  }
 
   return {
     main(line) {
       const e = entryOf(line)
+      if (e) count(e)
       // Older versions kept an agent's lines here too, without saying whose they are.
       if (e && !line.includes('"isSidechain":true')) hearMain(e)
     },
     sub(agentId, line) {
       const e = entryOf(line)
       if (!e) return
+      count(e)
       const r = byId.get(agentId)
       const waiting = early.get(agentId)
       if (r) hearAgent(r, e)
@@ -489,9 +548,10 @@ export const createTranscript = (): Transcript => {
           return agent && agent.state !== 'läuft' ? { ...c, state: 'fehler', endedAt: agent.endedAt } : { ...c }
         }),
         plan: plan.map(x => ({ ...x })),
+        jobs: newestJobs().map(j => ({ ...j })),
         agents: agentsNow().slice(-AGENTS).map(a => ({ ...a })),
-        suggestions: suggestions.map(x => ({ ...x })),
         model,
+        written: meter.written(),
       }
     },
   }
