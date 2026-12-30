@@ -2,7 +2,7 @@
 // Pure functions. A figure's markup holds no clock, so it stays the same from second to
 // second and its animation runs on undisturbed; everything that changes is in `rowSvg`.
 import type { Agent, Call, Item, Job, Mood, Role, Row, Status, Step } from './types'
-import { AMBER, ARROWS, BAR_H, CLAY as HANDS_ON, GREEN, HEAD_H, PAD, RED, TEXT_X, cardHead, fit, labelOf, nameOf, rail, segments, slab, station, svg, text, ticking, time, widthOf, wrap } from './draw'
+import { AMBER, ARROWS, BAR_H, CLAY as HANDS_ON, GREEN, HEAD_H, PAD, RAIL, RED, TEXT_X, cardHead, fit, labelOf, nameOf, rail, segments, slab, station, svg, text, ticking, time, widthOf, wrap } from './draw'
 import type { Mark, Pair } from './draw'
 import { tr } from './lang'
 import type { Both } from './lang'
@@ -270,7 +270,8 @@ export const stampSteps = (before: Step[], after: Step[], now: number): Step[] =
     }
   })
 
-export type Work = { done: Item[]; inHand: Item[]; next: Item[]; bar: ('ok' | 'bad' | 'now' | 'tr')[] }
+/** `left` are the agents that are through, `plan` the steps in the plan's own order; `open` is how many of them are not begun. */
+export type Work = { left: Item[]; plan: (Item & { mark: Mark; ticks?: number })[]; open: number; bar: ('ok' | 'bad' | 'now' | 'tr')[] }
 
 /** The current task beyond those at work: what is through, in the order it happened, and what is still to come. */
 export const workOf = (agents: Agent[], steps: Step[], isMainAtWork: boolean, now: number, prefix = ''): Work => {
@@ -278,9 +279,10 @@ export const workOf = (agents: Agent[], steps: Step[], isMainAtWork: boolean, no
     x.startedAt === undefined || x.endedAt === undefined ? '' : time(x.endedAt - x.startedAt)
   const team = agents.filter(x => x.state === 'läuft' || !x.isPast)
   const list = steps.map((x, i) => ({ ...x, id: `${prefix}step-${i}` })).filter(x => !x.isPast)
-  const ended = [
+  const doneOf = (x: (typeof list)[number]): Item => ({ id: x.id, title: x.content, state: x.isBad ? 'fehler' : 'fertig', clock: x.result ?? clockOf(x) })
+  const ended: { at: number; isShown: boolean; item: Item }[] = [
     ...team.flatMap(x => (x.state === 'läuft' ? [] : [{ at: x.endedAt ?? 0, isShown: !isLingering(x, now), item: { id: `${prefix}${x.id}`, title: `${nameOfAgent(x)} · ${x.description}`, state: x.state, clock: clockOf(x), agentId: `${prefix}${x.id}` } }])),
-    ...list.flatMap(x => (x.status !== 'completed' ? [] : [{ at: x.endedAt ?? 0, isShown: true, item: { id: x.id, title: x.content, state: x.isBad ? ('fehler' as const) : ('fertig' as const), clock: x.result ?? clockOf(x) } }])),
+    ...list.flatMap(x => (x.status !== 'completed' ? [] : [{ at: x.endedAt ?? 0, isShown: true, item: doneOf(x) }])),
   ].sort((x, z) => x.at - z.at)
   // With the agent at rest a step in hand is open like the others.
   const inHand = isMainAtWork ? list.filter(x => x.status === 'in_progress') : []
@@ -293,9 +295,14 @@ export const workOf = (agents: Agent[], steps: Step[], isMainAtWork: boolean, no
   }
   const itemOf = (x: (typeof list)[number]): Item => ({ id: x.id, title: x.content, state: 'offen', clock: x.result ? x.result + toldAgo(x) : '' })
   return {
-    done: ended.filter(x => x.isShown).map(x => x.item),
-    inHand: inHand.map(itemOf),
-    next: next.map(itemOf),
+    left: ended.filter(x => x.isShown && x.item.agentId !== undefined).map(x => x.item),
+    plan: list.map(x =>
+      x.status !== 'completed'
+        ? inHand.includes(x)
+          ? { ...itemOf(x), mark: 'now' as const, ...(!x.result && x.startedAt !== undefined && { ticks: Math.max(0, now - x.startedAt) }) }
+          : { ...itemOf(x), mark: 'to' as const }
+        : { ...doneOf(x), mark: x.isBad ? ('bad' as const) : ('ok' as const) }),
+    open: next.length,
     bar: [...ended.map(x => (x.item.state === 'fertig' ? ('ok' as const) : ('bad' as const))), ...Array<'now'>(atWork).fill('now'), ...next.map(() => 'tr' as const)],
   }
 }
@@ -491,6 +498,33 @@ export const itemSvg = (W: number, { title, state, right: said = '', ticks, mark
     `${slab(W, ITEM_H)}${link.up ? rail(0, cy - 9) : ''}${link.down ? rail(cy + 9, ITEM_H) : ''}${station(mark ?? (state === 'fertig' ? 'ok' : state === 'fehler' ? 'bad' : 'to'), cy)}
 ${text(TEXT_X, cy + 4.5, fit(title, 13, W - PAD - TEXT_X - (right ? widthOf(right, 12) + 10 : 0)), { size: 13, cls: 's' })}${ticks !== undefined ? ticking(W - PAD, cy + 4.5, ticks, { size: 12, cls: 'm', end: true }) : right ? text(W - PAD, cy + 4.5, right, { size: 12, cls: state === 'fehler' ? 'bad' : 'm', end: true }) : ''}`,
   )
+}
+
+// --- the plan --------------------------------------------------------------
+
+/** Its lines lie on a tile of their own, set in under the agent whose plan it is; the line of stations runs on beside it. */
+const PLAN_X = TEXT_X + 32
+const PLAN_END = PAD + 10
+export const PLAN_HEAD_H = 30
+const planTile = (W: number, H: number, isPassed: boolean, isTop: boolean, isLast: boolean): string => {
+  const [y, end] = [isTop ? 4 : -10, isLast ? H - 6 : H + 10]
+  return `${slab(W, H)}${isPassed ? rail(0, H) : ''}<rect class="tr" x="${TEXT_X}" y="${y}" width="${W - PAD - TEXT_X}" height="${end - y}" rx="8" opacity=".45"/>`
+}
+export const planHeadSvg = (W: number, title: string, count: string, right: string, isPassed: boolean): string =>
+  svg(W, PLAN_HEAD_H, {}, `${planTile(W, PLAN_HEAD_H, isPassed, true, false)}${text(TEXT_X + 10, 22, title, { size: 13.5, weight: 700 })}${text(TEXT_X + 18 + widthOf(title, 13.5) * 1.05, 22, count, { size: 12, cls: 's' })}${right ? text(W - PLAN_END, 22, right, { size: 12, cls: 's', end: true }) : ''}`)
+
+/** A step with its mark; a long name takes a second line, for it is what the plan is read for. */
+export const planSvg = (W: number, { title, mark, right: said = '', ticks }: { title: string; mark?: Mark; right?: string; ticks?: number }, isPassed: boolean, isLast: boolean): { source: string; height: number } => {
+  const right = ticks === undefined ? fit(said, 12, W * 0.38) : time(ticks)
+  const isNow = mark === 'now'
+  // Semibold runs a little wider than the estimate.
+  const lines = wrap(title, 13, (W - PLAN_END - PLAN_X - (right ? widthOf(right, 12) + 10 : 0)) * (isNow ? 0.93 : 1), 2)
+  const H = ITEM_H + (lines.length - 1) * 16 + (isLast ? 8 : 0)
+  return {
+    height: H,
+    source: svg(W, H, { ok: GREEN, bad: RED, wait: AMBER, now: HANDS_ON }, `${planTile(W, H, isPassed, false, isLast)}${mark ? `<g transform="translate(${TEXT_X + 17 - RAIL} 0)">${station(mark, ITEM_H / 2)}</g>` : ''}
+${lines.map((l, i) => text(PLAN_X, ITEM_H / 2 + 4.5 + i * 16, l, { size: 13, weight: isNow ? 600 : 400 })).join('')}${ticks !== undefined ? ticking(W - PLAN_END, ITEM_H / 2 + 4.5, ticks, { size: 12, cls: 's', end: true }) : right ? text(W - PLAN_END, ITEM_H / 2 + 4.5, right, { size: 12, cls: mark === 'bad' ? 'bad' : 's', end: true }) : ''}`),
+  }
 }
 
 /** The top of a card made of pieces: its name, a few words beside it, and a number at its right. With `isOpen` a button's piece follows. */

@@ -5,7 +5,7 @@ import type { Line, Link } from './agents'
 import type { Mark } from './draw'
 import type { Shown } from './photo'
 import {
-  FIGURE_W, FOOT_H, ITEM_H, LINGER, ROW_H, agentColor, agentName, callText, figureSvg, footSvg, headSvg, isBusy, isLingering, itemSvg, jobsNow, noteSvg, rowAlt, rowSvg, rowsOf, stateText, tallyHeight, tallySvg, workOf,
+  FIGURE_W, FOOT_H, ITEM_H, LINGER, PLAN_HEAD_H, ROW_H, agentColor, agentName, callText, figureSvg, footSvg, headSvg, isBusy, isLingering, itemSvg, jobsNow, noteSvg, planHeadSvg, planSvg, rowAlt, rowSvg, rowsOf, stateText, tallyHeight, tallySvg, workOf,
 } from './agents'
 import { BELL_W, bellSvg } from './bell'
 import { ARROWS, HEAD_H, PAD, REDRAW, cardHead, hasRoom, isBookkeeping, modelName, nameOf, slab, svg, text, time, wrap } from './draw'
@@ -135,7 +135,7 @@ export const viewOf = (s: Snapshot, v: View): { cards: Card[]; next: number } =>
     const atWork = allCrew.filter(isBusy).length - waiting
     const allBar = parts.flatMap(p => p.work.bar)
     const finished = allBar.filter(x => x === 'ok').length
-    const open = parts.reduce((n, p) => n + p.work.next.length, 0)
+    const open = parts.reduce((n, p) => n + p.work.open, 0)
     const count = [
       atWork > 0 && `${atWork} ${tr('at work', 'aktiv')}`,
       waiting > 0 && `${waiting} ${tr('waiting', waiting === 1 ? 'wartet' : 'warten')}`,
@@ -150,35 +150,58 @@ export const viewOf = (s: Snapshot, v: View): { cards: Card[]; next: number } =>
     const look = (id: string, label: string): Button => ({ label: `${label}. Details`, act: { do: 'look', id }, isOpen: id === v.look })
 
     const body = parts.flatMap(p => {
-      const ticked = p.work.done.filter(x => x.state === 'fertig').length
+      const { left, plan } = p.work
+      const isThrough = (x: { state: string }): boolean => x.state === 'fertig'
+      const ticked = [...left, ...plan].filter(isThrough).length
       const isFolded = ticked > 2
-      const behind = isFolded && !v.isWorkWide ? p.work.done.filter(x => x.state !== 'fertig') : p.work.done.slice(-30)
-      const through = tr(`${ticked} steps done`, `${ticked} Schritte geschafft`)
-      const openHere = p.work.next.length
-      const next = p.work.next.slice(0, openHere > MOST_NEXT ? MOST_NEXT - 1 : MOST_NEXT)
-      const more = openHere - next.length
-      const moreText = tr(`${more} more open`, `${more} weitere offen`)
+      const isShown = (x: { state: string }): boolean => !(isFolded && !v.isWorkWide && isThrough(x))
+      const gone = left.filter(isShown).slice(-30)
+      const fold: Button = {
+        label: v.isWorkWide ? tr('Show fewer steps', 'Weniger Schritte zeigen') : tr('Show all steps', 'Alle Schritte zeigen'),
+        act: { do: 'work' },
+        isOpen: v.isWorkWide,
+      }
+      const foldWord = v.isWorkWide ? tr('less', 'weniger') : tr('all ›', 'alle ›')
+      const next = plan.filter(x => x.mark === 'to').slice(0, p.work.open > MOST_NEXT ? MOST_NEXT - 1 : MOST_NEXT)
+      const more = p.work.open - next.length
+      const steps = plan.filter(x => (x.mark === 'to' ? next.includes(x) : isShown(x)))
+      const isFoldLine = isFolded && !plan.length
 
-      const last = (isFolded ? 1 : 0) + behind.length + p.crew.length + p.jobs.length + p.work.inHand.length + next.length + (more > 0 ? 1 : 0) + p.recent.length - 1
+      const last = (isFoldLine ? 1 : 0) + gone.length + p.crew.length + p.jobs.length + p.recent.length - 1
       let station = 0
       const link = (): Link => ({ up: station > 0, down: station++ < last })
       const isPeer = p.prefix !== ''
 
-      const foldBlock = (): Unplaced[][] =>
-        isFolded
-          ? [[piece(isPeer ? `work-${p.prefix}` : 'work', draw(itemSvg(W, { title: through, state: 'fertig', right: v.isWorkWide ? tr('less', 'weniger') : W < 320 ? tr('all ›', 'alle ›') : tr('show all ›', 'alle anzeigen ›') }, link()), W, ITEM_H), {
-              label: `${through}. ${v.isWorkWide ? tr('Show fewer steps', 'Weniger Schritte zeigen') : tr('Show all steps', 'Alle Schritte zeigen')}`,
-              act: { do: 'work' },
-              isOpen: v.isWorkWide,
-            })]]
-          : []
-      const behindBlock = (): Unplaced[][] =>
-        behind.flatMap(x => {
-          const here = link()
-          const alt = `${x.title}: ${stateText(x.state)}`
-          const line = draw(itemSvg(W, { ...x, right: x.clock }, here), W, ITEM_H, alt)
-          return x.agentId === undefined ? [[piece(`item-${x.id}`, line)]] : [[piece(`item-${x.id}`, line, look(x.agentId, alt))], ...noteOf(p, x.agentId, here)]
-        })
+      const planBlock = (): Unplaced[][] => {
+        if (!plan.length) return []
+        const isPassed = station <= last
+        const count = tr(`${plan.filter(isThrough).length} of ${plan.length} done`, `${plan.filter(isThrough).length} von ${plan.length} fertig`)
+        const name = tr('Tasks', 'Aufgaben')
+        const head = draw(planHeadSvg(W, name, count, isFolded ? foldWord : '', isPassed), W, PLAN_HEAD_H, `${name}: ${count}`)
+        const lines = [
+          ...steps.map(x => ({ key: `item-${x.id}`, title: x.title, mark: x.mark, right: x.clock, ticks: x.ticks, alt: `${x.title}: ${x.mark === 'now' ? tr('in progress', 'in Arbeit') : stateText(x.state)}` })),
+          ...(more > 0 ? [{ key: isPeer ? `more-${p.prefix}` : 'more', title: tr(`${more} more open`, `${more} weitere offen`), mark: undefined, right: '', ticks: undefined, alt: tr(`${more} more open`, `${more} weitere offen`) }] : []),
+        ]
+        return [
+          [piece(isPeer ? `work-${p.prefix}` : 'work', head, isFolded ? { ...fold, label: `${name}: ${count}. ${fold.label}` } : undefined)],
+          ...lines.map((x, i) => {
+            const { source, height } = planSvg(W, x, isPassed, i === lines.length - 1)
+            return [piece(x.key, draw(source, W, height, x.alt))]
+          }),
+        ]
+      }
+      const goneBlock = (): Unplaced[][] => {
+        const through = tr(`${ticked} agents done`, `${ticked} Agenten fertig`)
+        return [
+          ...(isFoldLine ? [[piece(isPeer ? `work-${p.prefix}` : 'work', draw(itemSvg(W, { title: through, state: 'fertig', right: foldWord }, link()), W, ITEM_H), { ...fold, label: `${through}. ${v.isWorkWide ? tr('Show fewer', 'Weniger zeigen') : tr('Show all', 'Alle zeigen')}` })]] : []),
+          ...gone.flatMap(x => {
+            const here = link()
+            const alt = `${x.title}: ${stateText(x.state)}`
+            const line = draw(itemSvg(W, { ...x, right: x.clock }, here), W, ITEM_H, alt)
+            return x.agentId === undefined ? [[piece(`item-${x.id}`, line)]] : [[piece(`item-${x.id}`, line, look(x.agentId, alt))], ...noteOf(p, x.agentId, here)]
+          }),
+        ]
+      }
       const rowsBlock = (list: typeof p.crew): Unplaced[][] =>
         list.flatMap(d => {
           const here = link()
@@ -186,10 +209,6 @@ export const viewOf = (s: Snapshot, v: View): { cards: Card[]; next: number } =>
           const color = d.id === `${p.prefix}chef` ? p.color : undefined
           return [[piece(`row-${d.id}`, [draw(figureSvg(d.role, d.mood, here, color), FIGURE_W, ROW_H), draw(rowSvg(words, d, color), words, ROW_H)], look(d.id, rowAlt(d)))], ...noteOf(p, d.id, here)]
         })
-      const nextBlock = (): Unplaced[][] => [
-        ...next.map(x => [piece(`item-${x.id}`, draw(itemSvg(W, { ...x, right: x.clock }, link()), W, ITEM_H, `${x.title}: ${stateText(x.state)}`))]),
-        ...(more > 0 ? [[piece(isPeer ? `more-${p.prefix}` : 'more', draw(itemSvg(W, { title: moreText, state: 'offen' }, link()), W, ITEM_H, moreText))]] : []),
-      ]
       const recentBlock = (): Unplaced[][] =>
         p.recent.map(c => {
           const text = callText(c)
@@ -203,15 +222,9 @@ export const viewOf = (s: Snapshot, v: View): { cards: Card[]; next: number } =>
           const clock = j.endedAt === undefined ? { ticks: p.sat - j.startedAt } : { right: time(j.endedAt - j.startedAt) }
           return [piece(`item-${p.prefix}job-${j.id}`, draw(itemSvg(W, { title, state: j.state === 'fehler' ? 'fehler' : 'offen', mark: CALL_MARK[j.state], ...clock }, link()), W, ITEM_H, `${title}: ${callStateText(j.state)}`))]
         })
-      const inHandBlock = (): Unplaced[][] =>
-        p.work.inHand.map(x => [piece(`item-${x.id}`, draw(itemSvg(W, { ...x, right: x.clock, mark: 'now' }, link()), W, ITEM_H, `${x.title}: ${tr('in progress', 'in Arbeit')}`))])
 
-      const lead = p.crew.slice(0, 1)
-      const subs = p.crew.slice(1)
-      // A peer's row heads its own steps or calls, then its subagents; main keeps done steps above when it has a plan.
-      return isPeer
-        ? [...rowsBlock(lead), ...foldBlock(), ...behindBlock(), ...inHandBlock(), ...jobsBlock(), ...nextBlock(), ...recentBlock(), ...rowsBlock(subs)]
-        : [...foldBlock(), ...behindBlock(), ...rowsBlock(lead), ...inHandBlock(), ...jobsBlock(), ...recentBlock(), ...rowsBlock(subs), ...nextBlock()]
+      // Each agent's row heads its plan or its last calls, then what runs beside it and its helpers.
+      return [...rowsBlock(p.crew.slice(0, 1)), ...planBlock(), ...jobsBlock(), ...recentBlock(), ...goneBlock(), ...rowsBlock(p.crew.slice(1))]
     })
 
     return [

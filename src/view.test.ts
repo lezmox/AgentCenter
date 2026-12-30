@@ -42,6 +42,27 @@ test('folds finished steps and cuts a long plan', () => {
   assert.equal(keys(s, view({ isWorkWide: true }), 'agents').filter(k => k.startsWith('item-')).length, 12)
 })
 
+test('the plan stands under its agent in its own order, each finished step ticked and none greyed out', () => {
+  const plan = [
+    { content: 'Measure', status: 'in_progress' as const, startedAt: now - 83_000 },
+    { content: 'Inspect the whole game code and everything in the workspace', status: 'completed' as const },
+    { content: 'Present', status: 'pending' as const },
+  ]
+  const { pieces } = viewOf(snapshot({ plan }), view()).cards.find(c => c.id === 'agents')!
+  const at = pieces.findIndex(p => p.key === 'row-chef')
+  assert.deepEqual(pieces.slice(at, at + 5).map(p => p.key), ['row-chef', 'work', 'item-step-0', 'item-step-1', 'item-step-2'])
+  assert.equal(pieces[at + 1]!.images[0]!.alt, 'Tasks: 1 of 3 done')
+  const [current, done, open] = pieces.slice(at + 2, at + 5).map(p => p.images[0]!)
+  assert.match(done!.source, /class="ok"[^]*class="tick"/)
+  assert.ok(!/class="ok"/.test(current!.source + open!.source))
+  for (const x of [current!, done!, open!]) assert.match(x.source, /<text class="t"/)
+  // The one in hand has a clock that runs on by itself.
+  assert.match(current!.source, /k0[^>]*>1:23<[^]*>1:24</)
+  assert.ok(!/class="s k/.test(done!.source + open!.source))
+  // A long name goes on in a second line.
+  assert.ok(done!.height > current!.height)
+})
+
 test('pieces of a card lie edge to edge', () => {
   const s = snapshot({ jobs: [{ id: 'j', title: 'Build', startedAt: now - 5000, state: 'läuft' }], plan: steps(4, 'pending') })
   for (const W of [229, 340, 540])
