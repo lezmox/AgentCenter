@@ -10,7 +10,7 @@ A port of [Claude Live Status](https://github.com/kromminga15-prog/Claude-Live-S
 orca plugin dev load .
 ```
 
-It runs its own code, so Orca lists the access it asks for and prints the command that approves it. Then open **AgentCenter** in the right sidebar. On Windows, a click on the status bar item or **AgentCenter: show or hide the popup** in the command palette opens the popup, which stays on top.
+It runs its own code, so Orca lists the access it asks for and prints the command that approves it. Then open **AgentCenter** in the right sidebar. On Windows, a click on the status bar item or **AgentCenter: show or hide the popup** in the command palette opens the popup, which stays on top. If the panel is open then, Orca's right sidebar closes, and with it the panel's page and its memory; a click on the panel brings it back with a button that moves AgentCenter from the popup into it.
 
 ## What it shows
 

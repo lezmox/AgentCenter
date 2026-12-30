@@ -168,12 +168,32 @@ const told = ({ typed, text }: { typed: boolean; text: string }): void => {
   }
 }
 
+// While the popup is open the panel draws nothing and asks for nothing.
+let isOff = false
+const off = el(
+  'div',
+  { className: 'line', hidden: true },
+  el('p', { textContent: tr('AgentCenter is in the popup.', 'AgentCenter ist im Popup.') }),
+  word(tr('Show it here', 'Hier zeigen'), () => void attempt(() => orca.plugin.request('popup.close', null))),
+)
+document.body.prepend(off)
+const setOff = async (to: boolean): Promise<void> => {
+  isOff = to
+  off.hidden = !to
+  if (!to) return desk.load()
+  desk.stop()
+  hush()
+  loading.hidden = true
+  cardsBox.replaceChildren()
+}
+
 const desk = createDesk({
   request: (name, input) => orca.plugin.request(name as never, input as never) as never,
   store: { get: key => orca.storage.get(key), set: (key, value) => orca.storage.set(key, value as never) },
   isDark: () => document.documentElement.classList.contains('dark'),
   isAway: () => document.hidden,
-  show,
+  // An answer can still be on its way as the popup takes over.
+  show: cards => (isOff ? desk.stop() : show(cards)),
   told,
 })
 
@@ -196,4 +216,9 @@ orca.plugin.on('snapshot.changed', s => {
   desk.receive(s)
 })
 orca.plugin.on('live.changed', desk.live)
-void attempt(desk.load)
+orca.plugin.on('popup.changed', ({ isOpen }) => {
+  void attempt(() => setOff(isOpen))
+  // Where Orca refuses, the line with the button stays.
+  if (isOpen) void orca.plugin.request('panel.hide', null).catch(() => undefined)
+})
+void attempt(async () => setOff((await orca.plugin.request('popup.get', null)).isOpen))

@@ -113,6 +113,27 @@ export const toneFor = (last: Look | undefined, now: Look): 'ask' | 'done' | und
   return now.turnEndedAt - now.turnStartedAt >= QUICK ? 'done' : undefined
 }
 
+/** Whether the popup stands in for the panel. While it does the panel is told nothing, and the one open as it comes up is hidden. */
+export const createShade = (tell: (isOpen: boolean) => void, toggleSidebar: () => Promise<unknown>) => {
+  let isOpen = false
+  let isHidden = false
+  return {
+    isOpen: (): boolean => isOpen,
+    set(to: boolean): void {
+      if (to === isOpen) return
+      isOpen = to
+      isHidden = false
+      tell(to)
+    },
+    /** Once for each popup, however many panels ask: Orca only knows how to toggle the sidebar. */
+    async hide(): Promise<{ ok: boolean }> {
+      if (!isOpen || isHidden) return { ok: false }
+      isHidden = true
+      return { ok: (await toggleSidebar()) !== undefined }
+    },
+  }
+}
+
 /** Answers popup requests from the shared panel handler table plus the allowed storage keys. */
 export const makeAnswer = (
   handlers: Record<string, (input: any) => unknown>,
@@ -507,6 +528,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   let popup: Popup = NOOP_POPUP
+  const shade = createShade(
+    isOpen => orca.panels.post('popup.changed', { isOpen }),
+    () => attempt(() => orca.host.call('commands.run', { action: 'sidebar.right.toggle' })),
+  )
 
   let posted = ''
   let postedAt = 0
@@ -525,7 +550,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (text === posted && !(isRunning && now - postedAt >= REDRAW) && !hasCelebrated) return
     posted = text
     postedAt = now
-    orca.panels.post('snapshot.changed', all)
+    if (!shade.isOpen()) orca.panels.post('snapshot.changed', all)
     popup.receive(all)
   }
 
@@ -538,7 +563,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const text = JSON.stringify(now)
     if (text === live) return
     live = text
-    orca.panels.post('live.changed', now)
+    if (!shade.isOpen()) orca.panels.post('live.changed', now)
     popup.live(now)
   }
 
@@ -661,6 +686,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       post()
       return { chimes }
     },
+    'popup.get': () => ({ isOpen: shade.isOpen() }),
+    'popup.close': async () => {
+      await popup.close()
+      return null
+    },
+    'panel.hide': shade.hide,
     'roadmap.approve': () => {
       const waiting = waitingIn(roadmap)
       return waiting ? type(acceptText(waiting)) : { typed: false, text: '' }
@@ -672,7 +703,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   const answer = makeAnswer(handlers as Record<string, (input: any) => unknown>, orca.storage)
-  if (isWindows) popup = createPopup(root, answer, log)
+  if (isWindows) popup = createPopup(root, answer, log, shade.set)
   // Orca lists a command on every system, so elsewhere it is there and does nothing.
   orca.commands.register('popup', () => popup.toggle())
 

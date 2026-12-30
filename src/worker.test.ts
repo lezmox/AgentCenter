@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import process from 'node:process'
 import type { Live, Snapshot } from './protocol'
 import * as main from './worker'
-import { makeAnswer, toneFor } from './worker'
+import { createShade, makeAnswer, toneFor } from './worker'
 
 const ID = '11111111-2222-4333-8444-555555555555'
 const AGY_ID = '24ffdb71-2a0a-4778-8dac-e091bb4ab9b1'
@@ -109,6 +109,26 @@ test('adds nothing to what an agent is told, and has no tool call wait for it', 
 })
 
 const ROAD = JSON.stringify({ goal: 'g', phases: [{ name: '!Part\n1\u001b[31m\u202e', state: 'review' }, { name: 'Part 2' }] })
+
+test('hides the panel once as the popup comes up, and never else', async () => {
+  const told: boolean[] = []
+  let toggles = 0
+  const shade = createShade(isOpen => told.push(isOpen), async () => ++toggles)
+  assert.deepEqual(await shade.hide(), { ok: false })
+  shade.set(true)
+  shade.set(true)
+  // Two windows, two panels: a second toggle would bring the sidebar back.
+  assert.deepEqual([await shade.hide(), await shade.hide()], [{ ok: true }, { ok: false }])
+  shade.set(false)
+  assert.deepEqual(await shade.hide(), { ok: false })
+  shade.set(true)
+  assert.deepEqual(await shade.hide(), { ok: true })
+  assert.deepEqual([told, toggles], [[true, false, true], 2])
+  // Orca refuses.
+  const refused = createShade(() => undefined, async () => undefined)
+  refused.set(true)
+  assert.deepEqual(await refused.hide(), { ok: false })
+})
 
 test('types without sending: one line, no control characters', async () => {
   writeFileSync(file, line('user', 'Go'))

@@ -61,11 +61,16 @@ declare module 'orca' {
     'photo.get': { input: { key: string }; output: { data: string | null } }
     'photo.open': { input: { key: string }; output: { ok: boolean } }
     'chimes.toggle': { input: null; output: { chimes: boolean } }
+    'popup.get': { input: null; output: { isOpen: boolean } }
+    'popup.close': { input: null; output: null }
+    /** An open panel asks for it when the popup comes up: Orca closes the page of a panel that is out of sight. */
+    'panel.hide': { input: null; output: { ok: boolean } }
     /** Types text into the session's terminal without sending it; where there is none, `text` comes back to be copied. */
     'roadmap.approve': { input: null; output: { typed: boolean; text: string } }
   }
   interface PluginPanelEvents {
     'snapshot.changed': Snapshot
     'live.changed': Live
+    'popup.changed': { isOpen: boolean }
   }
 }

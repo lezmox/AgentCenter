@@ -56,7 +56,7 @@ export const createPages = () => {
 
 type Active = { child: any; gone: Promise<void>; desk: ReturnType<typeof createDesk>; closing?: Promise<void> }
 
-export const createPopup = (root: string, answer: Answer, log: (message: string) => void): Popup => {
+export const createPopup = (root: string, answer: Answer, log: (message: string) => void, changed: (isOpen: boolean) => void = () => undefined): Popup => {
   let live: Live | undefined
   let active: Active | null = null
   let queue = Promise.resolve()
@@ -64,6 +64,7 @@ export const createPopup = (root: string, answer: Answer, log: (message: string)
   const teardown = (inst: Active): Promise<void> =>
     (inst.closing ??= (async () => {
       if (active === inst) active = null
+      changed(false)
       inst.desk.stop()
       // The window closes itself when its stdin ends.
       inst.child.stdin.end()
@@ -80,6 +81,7 @@ export const createPopup = (root: string, answer: Answer, log: (message: string)
     const pages = createPages()
     let acts = new Map<string, Act>()
     let isDark = true
+    let isUp = false
     const desk = createDesk({
       request: async (name, input) => (await answer(name, input)) as never,
       store: { get: async key => ((await answer('storage.get', { key })) as { value?: unknown } | null)?.value, set: (key, value) => answer('storage.set', { key, value }) },
@@ -106,6 +108,8 @@ export const createPopup = (root: string, answer: Answer, log: (message: string)
       for (const line of lines) {
         const [what, first = '', second] = line.split('\t')
         if (what === 'W') {
+          // Its first word: the window is there.
+          if (!isUp && active === inst) changed((isUp = true))
           const was = isDark
           isDark = second === '1'
           desk.setWidth(Math.max(200, Number(first) || 0))
