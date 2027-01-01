@@ -40,6 +40,9 @@ const TOOLS: Record<string, Both> = {
   NotebookEdit: ['Edits', 'Bearbeitet'],
   Bash: ['Command', 'Befehl'],
   PowerShell: ['Command', 'Befehl'],
+  mcp__fastsh__run: ['Command', 'Befehl'],
+  mcp__fastsh__run_batch: ['Command', 'Befehl'],
+  mcp__fastsh__session: ['Background command', 'Hintergrundbefehl'],
   Grep: ['Searches', 'Durchsucht'],
   Glob: ['Looks for files', 'Sucht Dateien'],
   ToolSearch: ['Loads tools', 'Lädt Werkzeuge'],
@@ -109,13 +112,22 @@ export const wrap = (s: string, size: number, max: number, most: number): string
   const lines: string[] = []
   let line = ''
   for (const word of s.split(/[ \n\t]+/)) {
-    if (line && widthOf(`${line} ${word}`, size) > max) {
+    if (widthOf(word, size) > max) {
+      // Wider than a line, such as a path: it fills the rest of this one and goes on in the next.
+      if (line) line += ' '
+      for (const ch of word) {
+        if (line && widthOf(line + ch, size) > max) {
+          lines.push(line.trimEnd())
+          line = ''
+        }
+        line += ch
+      }
+    } else if (line && widthOf(`${line} ${word}`, size) > max) {
       lines.push(line)
       line = word
     } else line = line ? `${line} ${word}` : word
   }
   if (line) lines.push(line)
-  // A single word can be wider than the line.
   if (lines.length <= most) return lines.map(l => fit(l, size, max))
   return [...lines.slice(0, most - 1).map(l => fit(l, size, max)), fit(lines.slice(most - 1).join(' '), size, max)]
 }
@@ -134,6 +146,7 @@ const FRAMES = REDRAW / 1000 + 4
  * nothing moves, a number changes.
  */
 export const ticking = (x: number, y: number, ms: number, look: TextLook, say: (clock: string) => string = c => c): string => {
+  if (isStill) return text(x, y, say(time(ms)), look)
   // `time` rounds: the first second shown is the rest of the one under way.
   const first = 1000 - ((ms + 500) % 1000)
   const shown = Array.from({ length: FRAMES }, (_, i) => i)
@@ -151,6 +164,12 @@ export const setDark = (dark: boolean): void => {
   isDark = dark
 }
 
+let isStill = false
+/** With nobody at work nothing moves: a single movement keeps the page busy at the full rate of the screen. */
+export const setStill = (still: boolean): void => {
+  isStill = still
+}
+
 // `colors` names classes: `<name>` fills with the color, `<name>-l` strokes with it.
 export const svg = (W: number, H: number, colors: Record<string, Pair>, body: string): string => {
   const rules = (i: 0 | 1): string =>
@@ -163,11 +182,11 @@ export const svg = (W: number, H: number, colors: Record<string, Pair>, body: st
 ${rules(0)}
 ${isDark ? `.t{fill:#f0efec}.s{fill:#b3b1ab}.m{fill:#8a8882}.card{fill:#2a2a28}.tr{fill:#3e3d3a}.ln{stroke:#403f3b}.hollow{stroke:#5a5853}.tick{stroke:#16301f}.tick-t{fill:#1f1e1d}${rules(1)}` : ''}
 .spin{animation:sp 1s steps(8) infinite}.pulse{animation:pu 2s steps(4) infinite}
-.d2{animation-delay:-.8s}.d3{animation-delay:-.6s}
+.d2{animation-delay:-.75s}.d3{animation-delay:-.5s}
 @keyframes sp{to{transform:rotate(360deg)}}@keyframes pu{50%{opacity:.3}}
 @media (prefers-reduced-motion:reduce){.spin,.pulse{animation:none}}
 </style>
-${body}</svg>`
+${body}${isStill ? '<style>*{animation:none!important}</style>' : ''}</svg>`
 }
 
 export const check = (x: number, y: number, cls: string, k = 1, width = 1.8): string =>

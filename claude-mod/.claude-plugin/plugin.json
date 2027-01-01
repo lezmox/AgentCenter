@@ -1,0 +1,5 @@
+{
+  "name": "agentcenter-tokens",
+  "version": "0.1.0",
+  "description": "Tells the AgentCenter panel in Orca how many tokens Claude has written, while it is still writing."
+}

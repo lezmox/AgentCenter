@@ -147,6 +147,7 @@ test('saidIn picks the first real sentence and strips markdown', () => {
   ].join('\n')
   assert.equal(saidIn(prose), 'Updated transcript.ts: jobs now outlive turns.')
   assert.equal(saidIn('## Only a heading\n\nLabel:\n| A | B |\n| - | - |\n| 1 | 2 |'), '')
+  assert.equal(saidIn('It works. Now I test it. ' + 'Then a much longer sentence comes that would only be cut in the end, so it is left out. '), 'It works. Now I test it.')
   const long = 'word '.repeat(80)
   assert.equal(saidIn(long).length, 200)
   assert.ok(saidIn(long).endsWith('…'))

@@ -9,7 +9,7 @@ import { readFile, readdir, stat } from 'node:fs/promises'
 // @ts-ignore
 import { cpus, freemem, homedir, totalmem } from 'node:os'
 // @ts-ignore
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 // @ts-ignore
 import process from 'node:process'
 // @ts-ignore
@@ -164,14 +164,22 @@ const joined = (parts: Uint8Array[]): Uint8Array => {
 }
 
 export type SessionKind = 'claude' | 'antigravity'
-export type Session = { path: string; kind: SessionKind; read(): Promise<boolean>; state(): SessionState }
+export type Session = { path: string; kind: SessionKind; read(): Promise<boolean>; state(): SessionState; writing(): Promise<number> }
+
+/** The tokens of the message under way, as claude-mod tells them for the session of this transcript: 0 where it tells none. */
+const writingOf = (path: string): (() => Promise<number>) => {
+  const file = join(path, '..', '..', '..', 'agentcenter', basename(path, '.jsonl') + '.json')
+  const read = watched(text => Number(JSON.parse(text).tokens) || 0, 0)
+  // A Claude that was killed leaves its last count behind.
+  return async () => ((await statOf(file))?.mtimeMs ?? 0) > Date.now() - 60_000 ? read([file]) : 0
+}
 
 /** One session with its agents. `read` takes in what is new; once it says false, the session is to be opened again. */
 export const openSession = (path: string, kind: SessionKind = 'claude'): Session => {
   if (kind === 'antigravity') {
     const transcript = createAntigravity()
     const main = tail(path, line => transcript.main(line))
-    return { path, kind, state: () => transcript.state(), read: main }
+    return { path, kind, state: () => transcript.state(), read: main, writing: async () => 0 }
   }
   const transcript = createTranscript()
   const main = tail(path, line => transcript.main(line))
@@ -182,6 +190,7 @@ export const openSession = (path: string, kind: SessionKind = 'claude'): Session
     path,
     kind,
     state: () => transcript.state(),
+    writing: writingOf(path),
     read: async () => {
       if (!(await main())) return false
       for (const name of await namesIn(dir)) {

@@ -158,9 +158,15 @@ const JOB_ENDED = 60_000
 /** The background commands that still run, and those that have just ended. */
 export const jobsNow = (jobs: Job[], now: number): Job[] => jobs.filter(j => now - j.startedAt < JOB_MOST && (j.endedAt === undefined || now - j.endedAt < JOB_ENDED))
 
+/** The command of a shell tool such as fastsh, which can also run several at once: then how many, and the first. */
+export const commandIn = ({ cmd, cmds, jobs }: Record<string, unknown>): string => {
+  const list = [cmd, ...(Array.isArray(cmds) ? cmds : []), ...(Array.isArray(jobs) ? jobs.map(j => j?.cmd) : [])].filter((x): x is string => typeof x === 'string' && x !== '')
+  return list.length > 1 ? `${list.length} ${tr('commands', 'Befehle')}: ${list[0]}` : (list[0] ?? '')
+}
+
 /** What a call does. A shell command mostly says it in words of its own: that it is a command need not stand before them. */
 export const callText = ({ tool, detail }: Pick<Call, 'tool' | 'detail'>): string =>
-  detail && /^(Bash|PowerShell|run_command)$/.test(tool) ? detail : [nameOf(tool), detail].filter(Boolean).join(' · ')
+  detail && /^(Bash|PowerShell|run_command|mcp__fastsh__run(_batch)?)$/.test(tool) ? detail : [nameOf(tool), detail].filter(Boolean).join(' · ')
 
 // A task that begins with a link says more in the words after it.
 const wordsOf = (prompt: string): string => prompt.replace(/https?:\/\/\S+/g, '').replace(/\s+/g, ' ').trim() || prompt
@@ -386,34 +392,35 @@ const CONFETTI = ([[6, 4, '#f2bd4b'], [12, 2, '#74b3f2'], [31, 3, '#ec92c5'], [3
   .map(([x, y, fill], i) => r(x, y, 1.5, 1.5, fill, `fall t${(i % 3) + 1}`))
   .join('')
 
-// All that goes on without end moves in steps, some eight a second: smooth, it took a third of a processor core.
+// Every change of a drawing paints all of it again. So all that goes on without end keeps one beat, a quarter of a second:
+// however much of a figure moves, it is painted four times a second. Periods, steps and delays have to stay on that beat.
 const MOTION = `
-.bob{animation:bob 1.200s steps(1) infinite}.hop{animation:hop .7s steps(4) infinite}.rest{animation:rest 4s steps(4) infinite}
-.tapa,.tapb{animation:tap .44s steps(1) infinite}.tapb{animation-delay:-.22s}.wave{animation:tap .5s steps(1) infinite}
-.eye{transform-box:fill-box;transform-origin:50% 60%;animation:eye 4.300s steps(1) infinite}
-.sway{transform-box:fill-box;transform-origin:50% 100%;animation:sway 1.800s steps(4) infinite}
-.blip{animation:blip 1s steps(1) infinite}.steam{animation:steam 2.400s steps(19) infinite}.scan{animation:scan 3s steps(4) infinite}
-.type{transform-box:fill-box;transform-origin:0 50%;animation:type 3s steps(8) infinite}
-.bar{transform-box:fill-box;transform-origin:50% 100%;animation:bar 1.800s steps(4) infinite}
-.bubble{animation:bubble 1.800s steps(14) infinite}.draw{stroke-dasharray:40;animation:draw 4s steps(32) infinite}
-.pop{transform-box:fill-box;transform-origin:50% 50%;animation:pop 3.600s steps(4) infinite}.brush{animation:brush 1.800s steps(4) infinite}
-.prop{transform-box:fill-box;transform-origin:50% 50%;animation:prop .3s steps(2) infinite}
-.padl{animation:padl 1.200s steps(4) infinite}.ball{animation:ball 1.200s steps(10) infinite}
-.gear{transform-origin:42.500px 20.300px;animation:gear 4s steps(32) infinite}.fall{animation:fall 1.400s steps(11) infinite}.zz{animation:zz 3.600s steps(29) infinite}
-.off{opacity:.45}.sip{animation:sip 3.600s steps(4) infinite}.ask{animation:hop .9s steps(4) infinite}
-.late{animation-delay:-.6s}.t2{animation-delay:-1.100s}.t3{animation-delay:-.5s}
+.bob{animation:bob 1s steps(1) infinite}.hop,.ask{animation:hop 1s steps(2) infinite}.rest{animation:rest 4s steps(2) infinite}
+.tapa,.tapb,.wave{animation:tap .5s steps(1) infinite}.tapb{animation-delay:-.25s}
+.eye{transform-box:fill-box;transform-origin:50% 60%;animation:eye 4s steps(1) infinite}
+.sway{transform-box:fill-box;transform-origin:50% 100%;animation:sway 2s steps(4) infinite}
+.blip{animation:blip 1s steps(1) infinite}.steam{animation:steam 2s steps(4) infinite}.scan{animation:scan 4s steps(4) infinite}
+.type{transform-box:fill-box;transform-origin:0 50%;animation:type 4s steps(8) infinite}
+.bar{transform-box:fill-box;transform-origin:50% 100%;animation:bar 2s steps(4) infinite}
+.bubble{animation:bubble 2s steps(4) infinite}.draw{stroke-dasharray:40;animation:draw 4s steps(10) infinite}
+.pop{transform-box:fill-box;transform-origin:50% 50%;animation:pop 4s steps(4) infinite}.brush{animation:brush 2s steps(4) infinite}
+.prop{transform-box:fill-box;transform-origin:50% 50%;animation:prop .5s steps(1) infinite}
+.padl{animation:padl 1.500s steps(3) infinite}.ball{animation:ball 1.500s steps(3) infinite}
+.gear{transform-origin:42.500px 20.300px;animation:gear 4s steps(16) infinite}.fall{animation:fall 1.500s steps(6) infinite}.zz{animation:zz 4s steps(4) infinite}
+.off{opacity:.45}.sip{animation:sip 4s steps(2) infinite}
+.late{animation-delay:-.5s}.t2{animation-delay:-1s}.t3{animation-delay:-.5s}
 @keyframes bob{50%{transform:translateY(-1px)}}@keyframes hop{50%{transform:translateY(-4px)}}@keyframes rest{50%{transform:translateY(.8px)}}
-@keyframes sip{0%,55%,100%{transform:translateY(3px)}70%,85%{transform:none}}@keyframes tap{50%{transform:translateY(-1.500px)}}@keyframes eye{94%{transform:scaleY(.25)}98%{transform:none}}
+@keyframes sip{0%,50%,100%{transform:translateY(3px)}62.5%,87.5%{transform:none}}@keyframes tap{50%{transform:translateY(-1.500px)}}@keyframes eye{93.75%{transform:scaleY(.25)}}
 @keyframes sway{0%,100%{transform:rotate(-7deg)}50%{transform:rotate(7deg)}}@keyframes blip{50%{opacity:.15}}
-@keyframes steam{0%{opacity:0;transform:translateY(2px)}40%{opacity:.8}100%{opacity:0;transform:translateY(-4px)}}
+@keyframes steam{0%{opacity:0;transform:translateY(2px)}50%{opacity:.8}100%{opacity:0;transform:translateY(-4px)}}
 @keyframes scan{0%,100%{transform:translateX(-1px)}50%{transform:translateX(5px)}}
-@keyframes type{0%{transform:scaleX(0)}55%,100%{transform:none}}@keyframes bar{0%,100%{transform:scaleY(.35)}50%{transform:none}}
-@keyframes bubble{0%{opacity:0;transform:translateY(2px)}30%{opacity:1}100%{opacity:0;transform:translateY(-12px)}}
-@keyframes draw{0%{stroke-dashoffset:40}70%,100%{stroke-dashoffset:0}}@keyframes pop{0%,100%{transform:scale(.2)}40%,70%{transform:none}}
+@keyframes type{0%{transform:scaleX(0)}50%,100%{transform:none}}@keyframes bar{0%,100%{transform:scaleY(.35)}50%{transform:none}}
+@keyframes bubble{0%{opacity:0;transform:translateY(2px)}50%{opacity:1}100%{opacity:0;transform:translateY(-12px)}}
+@keyframes draw{0%{stroke-dashoffset:40}62.5%,100%{stroke-dashoffset:0}}@keyframes pop{0%,100%{transform:scale(.2)}25%,75%{transform:none}}
 @keyframes brush{0%,100%{transform:none}50%{transform:translate(6px,3px)}}@keyframes prop{50%{transform:scaleX(.3)}}
 @keyframes padl{50%{transform:translateY(2px)}}@keyframes ball{0%,100%{transform:none}50%{transform:translate(5.500px,2px)}}
 @keyframes gear{to{transform:rotate(360deg)}}@keyframes fall{0%{transform:translateY(-3px);opacity:1}100%{transform:translateY(22px);opacity:0}}
-@keyframes zz{0%{opacity:0;transform:translate(0,3px)}30%{opacity:1}100%{opacity:0;transform:translate(4px,-6px)}}
+@keyframes zz{0%{opacity:0;transform:translate(0,3px)}25%{opacity:1}100%{opacity:0;transform:translate(4px,-6px)}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important}}`
 
 /** One Clawd, dressed for the subject, as a station on the line. The same for as long as role, mood and place stay. */
@@ -487,17 +494,19 @@ ${second ? text(0, 41, second, { size: 12.5 }) : rest ? text(0, 41, fit(rest, 11
 
 export const ITEM_H = 26
 
-/** One step as a station: ticked off, crossed out or still open, and at its right how long it took or what a click does. */
-export const itemSvg = (W: number, { title, state, right: said = '', ticks, mark }: { title: string; state: Item['state']; right?: string; ticks?: number; mark?: Mark }, link: Link = NO_LINK): string => {
+/** One step as a station: ticked off, crossed out or still open, and at its right how long it took or what a click does. It takes up to `most` lines. */
+export const itemSvg = (W: number, { title, state, right: said = '', ticks, mark, most = 1 }: { title: string; state: Item['state']; right?: string; ticks?: number; mark?: Mark; most?: number }, link: Link = NO_LINK): { source: string; height: number } => {
   const cy = ITEM_H / 2
   const right = ticks === undefined ? fit(said, 12, W * 0.38) : time(ticks)
-  return svg(
+  const lines = wrap(title, 13, W - PAD - TEXT_X - (right ? widthOf(right, 12) + 10 : 0), most)
+  const H = ITEM_H + Math.max(0, lines.length - 1) * 16
+  return { height: H, source: svg(
     W,
-    ITEM_H,
+    H,
     { ok: GREEN, bad: RED, wait: AMBER, now: HANDS_ON },
-    `${slab(W, ITEM_H)}${link.up ? rail(0, cy - 9) : ''}${link.down ? rail(cy + 9, ITEM_H) : ''}${station(mark ?? (state === 'fertig' ? 'ok' : state === 'fehler' ? 'bad' : 'to'), cy)}
-${text(TEXT_X, cy + 4.5, fit(title, 13, W - PAD - TEXT_X - (right ? widthOf(right, 12) + 10 : 0)), { size: 13, cls: 's' })}${ticks !== undefined ? ticking(W - PAD, cy + 4.5, ticks, { size: 12, cls: 'm', end: true }) : right ? text(W - PAD, cy + 4.5, right, { size: 12, cls: state === 'fehler' ? 'bad' : 'm', end: true }) : ''}`,
-  )
+    `${slab(W, H)}${link.up ? rail(0, cy - 9) : ''}${link.down ? rail(cy + 9, H) : ''}${station(mark ?? (state === 'fertig' ? 'ok' : state === 'fehler' ? 'bad' : 'to'), cy)}
+${lines.map((l, i) => text(TEXT_X, cy + 4.5 + i * 16, l, { size: 13, cls: 's' })).join('')}${ticks !== undefined ? ticking(W - PAD, cy + 4.5, ticks, { size: 12, cls: 'm', end: true }) : right ? text(W - PAD, cy + 4.5, right, { size: 12, cls: state === 'fehler' ? 'bad' : 'm', end: true }) : ''}`,
+  ) }
 }
 
 // --- the plan --------------------------------------------------------------
@@ -513,12 +522,12 @@ const planTile = (W: number, H: number, isPassed: boolean, isTop: boolean, isLas
 export const planHeadSvg = (W: number, title: string, count: string, right: string, isPassed: boolean): string =>
   svg(W, PLAN_HEAD_H, {}, `${planTile(W, PLAN_HEAD_H, isPassed, true, false)}${text(TEXT_X + 10, 22, title, { size: 13.5, weight: 700 })}${text(TEXT_X + 18 + widthOf(title, 13.5) * 1.05, 22, count, { size: 12, cls: 's' })}${right ? text(W - PLAN_END, 22, right, { size: 12, cls: 's', end: true }) : ''}`)
 
-/** A step with its mark; a long name takes a second line, for it is what the plan is read for. */
-export const planSvg = (W: number, { title, mark, right: said = '', ticks }: { title: string; mark?: Mark; right?: string; ticks?: number }, isPassed: boolean, isLast: boolean): { source: string; height: number } => {
+/** A step with its mark; a long name takes up to `most` lines, for it is what the plan is read for. */
+export const planSvg = (W: number, { title, mark, right: said = '', ticks, most = 2 }: { title: string; mark?: Mark; right?: string; ticks?: number; most?: number }, isPassed: boolean, isLast: boolean): { source: string; height: number } => {
   const right = ticks === undefined ? fit(said, 12, W * 0.38) : time(ticks)
   const isNow = mark === 'now'
   // Semibold runs a little wider than the estimate.
-  const lines = wrap(title, 13, (W - PLAN_END - PLAN_X - (right ? widthOf(right, 12) + 10 : 0)) * (isNow ? 0.93 : 1), 2)
+  const lines = wrap(title, 13, (W - PLAN_END - PLAN_X - (right ? widthOf(right, 12) + 10 : 0)) * (isNow ? 0.93 : 1), most)
   const H = ITEM_H + (lines.length - 1) * 16 + (isLast ? 8 : 0)
   return {
     height: H,

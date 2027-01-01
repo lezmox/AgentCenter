@@ -16,7 +16,10 @@ export type Peer = {
   agents: Agent[]
 }
 
-/** Sent every three seconds, apart from the snapshot, which is large. */
+/** Whether the agents think or write, a tool runs for them, or nothing goes on but waiting for the person. */
+export type Doing = 'rest' | 'think' | 'run'
+
+/** Sent every second while it changes, apart from the snapshot, which is large. */
 export type Live = {
   /** The whole computer's, in percent. */
   cpu: number
@@ -26,8 +29,11 @@ export type Live = {
   /** Tokens a second over the last minute, and all that the sessions shown have written. */
   rate: number
   total: number
-  /** Tokens in each ten seconds of the last five minutes, the newest last. */
-  bars: number[]
+  /** Tokens of the turn under way, those still being written included where Claude Code tells of them (claude-mod). */
+  turn: number
+  doing: Doing
+  /** When the tool that runs was started, on the worker's clock. */
+  since?: number
 }
 
 /** Everything the panel draws, but for the pictures' bytes. `now` is the worker's clock when it was made. */

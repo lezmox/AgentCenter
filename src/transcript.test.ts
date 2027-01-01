@@ -1,4 +1,5 @@
 import { assert, test } from 'orca/testing'
+import { callText } from './agents'
 import { createTranscript } from './transcript'
 import type { Transcript } from './transcript'
 
@@ -330,4 +331,26 @@ test('background jobs start on backgroundTaskId, outlive turns, and end by notic
   }
   const latest = t.state().jobs
   assert.deepEqual([latest.length, latest[0]!.id, latest.at(-1)!.id], [20, 'job-7', 'job-26'])
+})
+
+test('what an agent writes on its way is kept as its story until the next task', () => {
+  const t = fed(user(0, 'Go'), says(1, 'm1', words('I look around.')), says(2, 'm2', words('Now I build it.')))
+  assert.deepEqual(t.state().status.story, [{ text: 'I look around.', at: at(1) }, { text: 'Now I build it.', at: at(2) }])
+  t.main(user(2, 'A bit thicker'))
+  t.main(says(3, 'm3', words('Done.'), 'end_turn'))
+  assert.equal(t.state().status.story?.length, 3)
+  t.main(user(9, 'Something else'))
+  assert.equal(t.state().status.story, undefined)
+})
+
+test('a fastsh call says which command it runs', () => {
+  const calls = fed(
+    user(0, 'Go'),
+    says(1, 'm1', use('c1', 'mcp__fastsh__run', { cmd: 'git status', cwd: 'C:/x' })),
+    says(2, 'm2', use('c2', 'mcp__fastsh__run_batch', { cmds: ['ls src', 'git log'] })),
+    says(3, 'm3', use('c3', 'mcp__fastsh__run_batch', { jobs: [{ id: 'a', cmd: 'npm test' }, null] })),
+    says(4, 'm4', use('c4', 'mcp__fastsh__session', { action: 'start', cmd: 'npm run dev' })),
+    says(5, 'm5', use('c5', 'mcp__fastsh__session', { action: 'read', id: 's1' })),
+  ).state().calls
+  assert.deepEqual(calls.map(callText), ['git status', '2 commands: ls src', 'npm test', 'Background command · npm run dev', 'Background command · read'])
 })

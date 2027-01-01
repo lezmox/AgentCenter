@@ -3,12 +3,12 @@ import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import type { PluginRequests } from 'orca'
 // @ts-ignore no typings for Node: the plugin has no dependencies
 import { join } from 'node:path'
-import type { Peer, Snapshot } from './protocol'
-import type { Call, Status } from './types'
-import { isLingering, rowsOf } from './agents'
+import type { Doing, Peer, Snapshot } from './protocol'
+import type { Call, Phase, Status } from './types'
+import { commandIn, isLingering, rowsOf } from './agents'
 import { REDRAW, labelOf } from './draw'
 import { languageIn, setLanguage, tr } from './lang'
-import { paceOf } from './live'
+import { createRising, paceOf, writtenSince } from './live'
 import { isWindows } from './native'
 import { createPopup } from './popup'
 import type { Popup } from './popup'
@@ -18,6 +18,10 @@ import type { Session, SessionKind } from './sources'
 import type { SessionState } from './transcript'
 
 const POLL = 1000
+/** How often the computer is asked how busy it is. */
+const LOAD = 4000
+/** A new count is drawn every other poll, rolling in between: drawn every second it cost the panel twice as much. */
+const COUNT = 1.5 * POLL
 /** How often Orca is asked for its agents where no event says that something changed. */
 const REFRESH = 5000
 // An answer that comes this quickly finds the person still looking.
@@ -58,7 +62,7 @@ const describeInput = (input: unknown): string => {
   const str = (k: string): string => (typeof o[k] === 'string' ? (o[k] as string) : '')
   const path = str('file_path') || str('path') || str('Path') || str('notebook_path')
   if (path) return short(path.split(/[\\/]/).slice(-2).join('/'), 90)
-  return short(['toolSummary', 'description', 'command', 'CommandLine', 'cmd', 'pattern', 'query', 'url', 'title'].map(str).find(Boolean) ?? '', 90)
+  return short(['toolSummary', 'description', 'command', 'CommandLine', 'pattern', 'query', 'url', 'title'].map(str).find(Boolean) || commandIn(o), 240)
 }
 
 const isErrorOutput = (output: unknown): boolean => {
@@ -99,6 +103,39 @@ type Look = Pick<Status, 'turnStartedAt' | 'turnEndedAt' | 'outcome'> & {
   asking?: Set<string>
   isBusy: boolean
   done: Set<string>
+}
+
+const TONES = ['1', '2', '3', '4', '5', '6'] as const
+
+/** Picks from a list in shuffled rounds so every sound plays before repeating, and never twice in a row. */
+export const createSoundPicker = (sounds: readonly string[], random: () => number = Math.random): (() => string) => {
+  let bag: string[] = []
+  let last: string | undefined
+  return () => {
+    if (!bag.length) {
+      bag = [...sounds]
+      for (let i = bag.length - 1; i > 0; i--) {
+        const j = Math.floor(random() * (i + 1))
+        ;[bag[i], bag[j]] = [bag[j]!, bag[i]!]
+      }
+      if (bag.length > 1 && bag[0] === last) {
+        const swap = 1 + Math.floor(random() * (bag.length - 1))
+        ;[bag[0], bag[swap]] = [bag[swap]!, bag[0]!]
+      }
+    }
+    last = bag.shift()!
+    return last
+  }
+}
+
+/** One picture for all at work: thinking shows before a tool that runs. Helpers work on where the turn itself is over. */
+export const doingOf = (phases: Phase[]): Doing =>
+  phases.some(p => p === 'wartet' || p === 'denkt' || p === 'schreibt') ? 'think' : phases.some(p => p !== 'freigabe') ? 'run' : 'rest'
+
+/** When what a session is at now was begun: its tools, else its helpers, else the time since the last tool. */
+export const startedIn = ({ status, calls, agents }: Pick<SessionState, 'status' | 'calls' | 'agents'>): number => {
+  const running = [calls, agents].map(list => list.filter(x => x.state === 'läuft').map(x => x.startedAt)).find(list => list.length)
+  return running ? Math.min(...running) : (calls.at(-1)?.endedAt ?? status.turnStartedAt)
 }
 
 /** The tone for what is new since the last look. What the first one finds is history. */
@@ -229,11 +266,12 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // --- the tones -----------------------------------------------------------
 
+  const nextTone = createSoundPicker(TONES)
   let rangAt = 0
-  const chime = (what: 'done' | 'ask'): void => {
+  const chime = (): void => {
     if (!chimes || !root || Date.now() - rangAt < 3000) return
     rangAt = Date.now()
-    void attempt(() => play(root, what))
+    void attempt(() => play(root, nextTone()))
   }
 
   // --- hooks and events memory ---------------------------------------------
@@ -484,7 +522,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const last = before
     before = now
     const tone = toneFor(last, now)
-    if (tone) chime(tone)
+    if (tone) chime()
     const learned = last ? finished.filter(a => !last.done.has(a.id)) : []
     if (!learned.length) return
     for (const a of learned) {
@@ -555,14 +593,44 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   let live = ''
-  const postLive = (): void => {
-    const written = [activeMainKey(), ...peerAgents.map(agentKey)].flatMap(key => states.get(key)?.written ?? [])
-    const { used, ...rest } = machine()
-    // To a tenth of a gigabyte, as it is shown: what looks the same is not sent.
-    const now = { ...rest, used: Math.round(used / 2 ** 30 * 10) / 10 * 2 ** 30, ...paceOf(written, Date.now()) }
+  let liveAt = 0
+  let liveDoing = ''
+  let load = machine()
+  let loadAt = Date.now()
+  const rising = createRising()
+  const postLive = async (): Promise<void> => {
+    if (Date.now() - loadAt >= LOAD) {
+      load = machine()
+      loadAt = Date.now()
+    }
+    const keys = [activeMainKey(), ...peerAgents.map(agentKey)].filter(key => states.has(key))
+    const all = keys.map(key => states.get(key)!)
+    const isAtWork = (s: SessionState): boolean => s.status.phase !== 'bereit' || s.agents.some(a => a.state === 'läuft')
+    const busy = keys.filter(key => isAtWork(states.get(key)!))
+    const writing = (await Promise.all(busy.map(key => tails.get(key)?.writing() ?? 0))).reduce((sum, n) => sum + n, 0)
+    // With nobody at work the last turn's count stays.
+    const turns = busy.length ? busy : keys.slice(0, 1)
+    const turn = turns.reduce((sum, key) => {
+      const s = states.get(key)
+      return sum + (s ? writtenSince(s.written, s.status.turnStartedAt) : 0)
+    }, writing)
+    const doing = doingOf(busy.map(key => (key === mainKey ? statusNow() : states.get(key)!.status).phase))
+    const pace = paceOf(all.map(s => s.written), Date.now())
+    const now = {
+      ...load,
+      // To a tenth of a gigabyte, as it is shown: what looks the same is not sent.
+      used: Math.round(load.used / 2 ** 30 * 10) / 10 * 2 ** 30,
+      ...pace,
+      ...rising(busy.map(key => `${key}@${states.get(key)?.status.turnStartedAt}`).join(), { turn, total: pace.total + writing }),
+      doing,
+      ...(doing === 'run' && { since: Math.min(...busy.map(key => startedIn(states.get(key)!))) }),
+    }
     const text = JSON.stringify(now)
-    if (text === live) return
+    // What is being done shows at once.
+    if (isStopped || text === live || (doing === liveDoing && Date.now() - liveAt < COUNT)) return
     live = text
+    liveAt = Date.now()
+    liveDoing = doing
     if (!shade.isOpen()) orca.panels.post('live.changed', now)
     popup.live(now)
   }
@@ -681,7 +749,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       await attempt(() => orca.storage.set('chimes', chimes))
       if (chimes) {
         rangAt = 0
-        chime('done')
+        chime()
       }
       post()
       return { chimes }
@@ -708,7 +776,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.commands.register('popup', () => popup.toggle())
 
   const timer = setInterval(tick, POLL)
-  const liveTimer = setInterval(postLive, 3000)
+  const liveTimer = setInterval(() => void attempt(postLive), POLL)
   void tick().then(postLive)
   stop = async () => {
     isStopped = true

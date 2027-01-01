@@ -3,7 +3,7 @@ import type { Agent, Call, Status, Step } from './types'
 import type { SessionState } from './transcript'
 import { nextNr, reportIn, roleOf, stampSteps } from './agents'
 import { createMeter } from './live'
-import { pointsIn, saidIn } from './points'
+import { pointsIn, saidIn, toldOn } from './points'
 
 type Json = Record<string, unknown>
 type Seen = { status: string; call?: Call }
@@ -54,9 +54,9 @@ const describe = (args: Json): string => {
   const path = ['Path', 'path', 'ScriptPath', 'file_path'].map(k => argStr(args, k)).find(Boolean)
   if (path) return short(path.split(/[\\/]/).slice(-2).join('/'), 90)
   const text = ['CommandLine', 'cmd', 'query', 'Description', 'Role', 'Action', 'Name', 'Prompt'].map(k => argStr(args, k)).find(Boolean)
-  if (text) return short(text, 90)
+  if (text) return short(text, 240)
   const cmds = decode(args.cmds)
-  if (Array.isArray(cmds) && cmds.length) return short(String(cmds[0] ?? ''), 90)
+  if (Array.isArray(cmds) && cmds.length) return short(String(cmds[0] ?? ''), 240)
   const paths = decode(args.paths)
   if (Array.isArray(paths) && paths.length) return short(String(paths[0] ?? '').split(/[\\/]/).slice(-2).join('/'), 90)
   return ''
@@ -131,7 +131,7 @@ export const createAntigravity = (): { main(line: string): void; state(): Sessio
   const hearText = (raw: string, at: number): void => {
     if (!raw) return
     const line = saidIn(raw)
-    if (line) status.said = line
+    if (line) Object.assign(status, { said: line, story: toldOn(status.story, line, at) })
     if (!planFromPoints && plan.some(x => !x.isPast)) return
     const next = pointsIn(raw)
     if (!next.length) return

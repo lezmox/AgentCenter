@@ -25,7 +25,7 @@ export const createDesk = ({ request, store, isDark, isAway, show, told }: Port)
   let at = 0
   let timer: ReturnType<typeof setTimeout> | undefined
   let shown: CardId[] = []
-  const open = { W: 0, order: CARDS, look: '', isWorkWide: true, isWayWide: true, live: null as View['live'] }
+  const open = { W: 0, order: CARDS, look: '', isWorkWide: true, isToldWide: false, isWayWide: true, live: null as View['live'] }
 
   // --- pictures --------------------------------------------------------------
 
@@ -112,6 +112,9 @@ export const createDesk = ({ request, store, isDark, isAway, show, told }: Port)
       case 'look':
         open.look = open.look === act.id ? '' : act.id
         break
+      case 'told':
+        open.isToldWide = !open.isToldWide
+        break
       case 'work':
       case 'way':
         if (act.do === 'work') open.isWorkWide = !open.isWorkWide
@@ -161,8 +164,10 @@ export const createDesk = ({ request, store, isDark, isAway, show, told }: Port)
     receive,
     press,
     live(to: Live): void {
+      const isNewClock = to.since !== undefined && to.since !== open.live?.to.since
       open.live = { from: open.live?.to ?? null, to }
-      if (!isAway()) redraw()
+      // A clock that starts needs the time as it is now.
+      if (!isAway()) isNewClock ? refresh() : redraw()
     },
     setWidth(W: number): void {
       if (W === open.W) return

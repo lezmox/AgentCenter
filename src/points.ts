@@ -60,7 +60,23 @@ const isSeparator = (line: string): boolean => {
   return cells.length >= 2 && cells.every(c => /^:?-+:?$/.test(c))
 }
 
-/** First real sentence in what an agent wrote, as one clean line of at most 200 characters. */
+const MOST_TOLD = 40
+/** What was told so far, with one line more. */
+export const toldOn = (story: { text: string; at: number }[] = [], text: string, at: number): { text: string; at: number }[] =>
+  text === story.at(-1)?.text ? story : [...story, { text, at }].slice(-MOST_TOLD)
+
+/** The first sentence, and those after it while all stay short: a line that is whole rather than cut. */
+const opening = (s: string): string => {
+  const [first = '', ...rest] = s.split(/(?<=[.!?])\s+(?=[\p{Lu}\d])/u)
+  let out = first
+  for (const next of rest) {
+    if (out.length + next.length >= 110) break
+    out += ` ${next}`
+  }
+  return out
+}
+
+/** First real sentence or two in what an agent wrote, as one clean line of at most 200 characters. */
 export const saidIn = (raw: string): string => {
   if (!raw) return ''
   const lines = (raw.length > MAX_TEXT ? raw.slice(0, MAX_TEXT) : raw).split(/\r?\n/)
@@ -94,7 +110,7 @@ export const saidIn = (raw: string): string => {
     if (!stripped || /^#{1,6}(?:\s|$)/.test(stripped)) continue
     const clean = plain(stripped)
     if (!clean || clean.endsWith(':') || !/\p{L}{2}/u.test(clean)) continue
-    return short(clean, 200)
+    return short(opening(clean), 200)
   }
   return ''
 }

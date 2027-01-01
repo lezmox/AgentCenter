@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import process from 'node:process'
 import type { Live, Snapshot } from './protocol'
 import * as main from './worker'
-import { createShade, makeAnswer, toneFor } from './worker'
+import { createShade, createSoundPicker, doingOf, makeAnswer, startedIn, toneFor } from './worker'
 
 const ID = '11111111-2222-4333-8444-555555555555'
 const AGY_ID = '24ffdb71-2a0a-4778-8dac-e091bb4ab9b1'
@@ -73,6 +73,12 @@ test('finds the session and tells the panel of it, line by line', async () => {
   const told = w.posts.find(p => p.event === 'live.changed')?.payload as Live
   assert.equal(told.total, 7)
   assert.ok(told.size > 0 && told.used > 0)
+  // What claude-mod tells of the message under way counts at once.
+  mkdirSync(join(dir, 'claude', 'agentcenter'), { recursive: true })
+  writeFileSync(join(dir, 'claude', 'agentcenter', `${ID}.json`), '{"tokens":120}')
+  await new Promise(done => setTimeout(done, 2500))
+  const latest = w.posts.filter(p => p.event === 'live.changed').at(-1)?.payload as Live
+  assert.deepEqual([latest.turn, latest.total, latest.doing, latest.since], [120, 127, 'think', undefined])
   assert.equal(first.status.turnEndedAt, undefined)
 
   const call = new TextEncoder().encode(line('assistant', [{ type: 'tool_use', id: 'c1', name: 'Read', input: { file_path: 'C:/x/größe.md' } }], { id: 'm1', stop_reason: 'tool_use' }))
@@ -173,6 +179,33 @@ test('rings for a question and for the end of a long turn, never for what was th
   assert.equal(toneFor(undefined, { ...running, isAsking: true }), undefined)
   // A peer asking triggers the ask tone even when another already was.
   assert.equal(toneFor({ ...running, isAsking: true, asking: new Set(['p1']) }, { ...running, isAsking: true, asking: new Set(['p1', 'p2']) }), 'ask')
+})
+
+test('alternates between all sounds and never plays one twice in a row', () => {
+  const sounds = ['1', '2', '3', '4', '5', '6']
+  // Deterministic worst-case RNGs (always 0 and always near 1) plus a seeded sequence.
+  for (const rng of [() => 0, () => 0.999999, (() => { let s = 42; return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 0x100000000) })()]) {
+    const pick = createSoundPicker(sounds, rng)
+    let prev: string | undefined
+    for (let round = 0; round < 20; round++) {
+      const seen = new Set<string>()
+      for (let i = 0; i < sounds.length; i++) {
+        const next = pick()
+        assert.notEqual(next, prev)
+        seen.add(next)
+        prev = next
+      }
+      assert.equal(seen.size, sounds.length)
+    }
+  }
+})
+
+test('thinking shows before a tool, and nothing moves while the person is waited for', () => {
+  assert.deepEqual([[], ['freigabe'], ['tool'], ['bereit'], ['tool', 'denkt']].map(p => doingOf(p as never)), ['rest', 'rest', 'run', 'run', 'think'])
+  const call = { id: 'c', tool: 'Bash', detail: '', startedAt: 50, endedAt: 70, state: 'ok' as const }
+  const status = { phase: 'tool' as const, prompt: '', turnStartedAt: 10, calls: 1, outcome: '' }
+  assert.equal(startedIn({ status, calls: [call, { ...call, startedAt: 80, endedAt: undefined, state: 'läuft' }], agents: [] }), 80)
+  assert.equal(startedIn({ status, calls: [call], agents: [] }), 70)
 })
 
 test('opens and hands over only pictures it knows', async () => {

@@ -1,9 +1,9 @@
 import { assert, test } from 'orca/testing'
-import type { Peer, Snapshot } from './protocol'
+import type { Doing, Peer, Snapshot } from './protocol'
 import type { Call } from './types'
 import type { View } from './view'
 import { setLanguage } from './lang'
-import { createMeter, paceOf } from './live'
+import { createMeter, createRising, paceOf, writtenSince } from './live'
 import { CARDS } from './order'
 import { viewOf, wideIn } from './view'
 
@@ -14,8 +14,8 @@ const snapshot = (more: Partial<Snapshot> = {}): Snapshot => ({
   status: { phase: 'denkt', prompt: 'Build it', turnStartedAt: now - 60_000, calls: 3, outcome: '' },
   ...more,
 })
-const live = { cpu: 20, used: 8 * 2 ** 30, size: 16 * 2 ** 30, rate: 42, total: 1234, bars: Array.from({ length: 30 }, () => 1) }
-const view = (more: Partial<View> = {}): View => ({ W: 340, at: now, order: CARDS, look: '', isWorkWide: false, isWayWide: false, photo: null, live: { from: null, to: live }, ...more })
+const live = { cpu: 20, used: 8 * 2 ** 30, size: 16 * 2 ** 30, rate: 42, total: 1234, turn: 567, doing: 'think' as const }
+const view = (more: Partial<View> = {}): View => ({ W: 340, at: now, order: CARDS, look: '', isWorkWide: false, isToldWide: false, isWayWide: false, photo: null, live: { from: null, to: live }, ...more })
 const keys = (s: Snapshot, v: View, id: string): string[] => viewOf(s, v).cards.find(c => c.id === id)?.pieces.map(p => p.key) ?? []
 const steps = (n: number, status: 'completed' | 'pending') => Array.from({ length: n }, (_, i) => ({ content: `${status} ${i}`, status }))
 const roadmap = { goal: 'Ship', stretches: [{ name: 'Phase 1: Sound', state: 'abnahme' as const, steps: [] }] }
@@ -24,7 +24,7 @@ test('shows the cards that have something to say, in the order kept', () => {
   const { cards } = viewOf(snapshot({ roadmap }), view({ order: ['way', 'photo', 'agents', 'ask', 'live'] }))
   assert.deepEqual(cards.map(c => c.id), ['way', 'photo', 'agents', 'ask', 'live'])
   assert.deepEqual(cards[0]?.pieces.map(p => p.key), ['way', 'down'])
-  assert.deepEqual(cards.at(-1)?.pieces.map(p => p.key), ['live', 'up'])
+  assert.deepEqual(cards.at(-1)?.pieces.map(p => p.key), ['doing', 'live', 'meters', 'up'])
 })
 
 test('without a session a calm card stands for the agents, and nothing can be typed', () => {
@@ -32,6 +32,14 @@ test('without a session a calm card stands for the agents, and nothing can be ty
   assert.deepEqual(viewOf(s, view()).cards.map(c => c.id), ['live', 'agents', 'photo', 'way'])
   assert.deepEqual(keys(s, view(), 'agents'), ['rest', 'up', 'down'])
   assert.equal(viewOf(s, view()).next, 60_000)
+})
+
+test('nothing moves while nobody is at work, and a command in the background counts as work', () => {
+  const isStill = (s: Snapshot): boolean[] => viewOf(s, view()).cards.flatMap(c => c.pieces.flatMap(p => p.images.map(i => i.source.includes('*{animation:none!important}</style></svg>'))))
+  const status = { ...snapshot().status, phase: 'bereit' as const, turnEndedAt: now - 1000 }
+  assert.ok(isStill(snapshot({ status })).every(Boolean))
+  assert.ok(!isStill(snapshot()).some(Boolean))
+  assert.ok(!isStill(snapshot({ status, jobs: [{ id: 'j', title: 'Build', startedAt: now - 5000, state: 'läuft' }] })).some(Boolean))
 })
 
 test('folds finished steps and cuts a long plan', () => {
@@ -92,6 +100,35 @@ test('the picture has an arrow only where there is one to leaf to', () => {
   assert.deepEqual(at(1), ['open', 'newer', 'up'])
   // On its way: no card at all rather than an empty one.
   assert.deepEqual(keys(snapshot({ photos }), view(), 'photo'), [])
+})
+
+test('while a tool runs its clock stands where the tokens do, and a long command takes three lines at most', () => {
+  const cmd = 'rg -n --glob src/very/long/path/that/never/ends/and/goes/on/and/on/and/on/file.ts '.repeat(5)
+  const s = snapshot({ calls: [{ id: 'c', tool: 'mcp__fastsh__run', detail: cmd, startedAt: now - 83_000, state: 'läuft' }, { id: 'd', tool: 'mcp__fastsh__run', detail: 'git status', startedAt: now, state: 'läuft' }] })
+  const { cards } = viewOf(s, view({ live: { from: null, to: { ...live, doing: 'run', since: now - 83_000 } } }))
+  const count = cards[0]!.pieces[1]!.images[0]!
+  assert.match(count.source, />1:23</)
+  assert.ok(!/token/i.test(count.source + count.alt))
+  const heights = cards[1]!.pieces.filter(p => p.key.startsWith('item-')).map(p => p.images[0]!.height)
+  assert.deepEqual(heights, [26 + 2 * 16, 26])
+})
+
+test('an agent without a list shows what it wrote as its steps, but never beside a list', () => {
+  const status = { phase: 'tool' as const, prompt: 'Build it', turnStartedAt: now - 100_000, calls: 3, outcome: '', story: [{ text: 'The run cycle works.', at: now - 60_000 }, { text: 'Next I test the swing.', at: now - 20_000 }] }
+  const told = (s: Snapshot) => viewOf(s, view()).cards.find(c => c.id === 'agents')!.pieces.filter(p => p.key.startsWith('told-')).map(p => p.images[0]!)
+  const [head, ...steps] = told(snapshot({ status }))
+  assert.equal(head!.alt, 'Steps: 3')
+  assert.deepEqual(steps.map(x => x.alt), ['Getting started: done', 'The run cycle works.: done', 'Next I test the swing.: in progress'])
+  assert.match(steps[0]!.source, />40 s</)
+  assert.match(steps[2]!.source, /k0[^>]*>20 s</)
+  const long = { ...status, story: Array.from({ length: 10 }, (_, i) => ({ text: `Step ${i} ${'goes on and on '.repeat(10)}to its end.`, at: now - 90_000 + i * 1000 })) }
+  const pieces = (isToldWide: boolean) => viewOf(snapshot({ status: long }), view({ isToldWide })).cards.find(c => c.id === 'agents')!.pieces.filter(p => p.key.startsWith('told-'))
+  assert.equal(pieces(false).length, 1 + 3)
+  assert.equal(pieces(true).length, 1 + 11)
+  assert.deepEqual(pieces(false)[0]!.button?.act, { do: 'told' })
+  // Each to its last word.
+  for (const x of pieces(true).slice(2)) assert.match(x.images[0]!.source, /end\.</)
+  assert.equal(told(snapshot({ status, plan: steps.map(x => ({ content: x.alt, status: 'pending' as const })) })).length, 0)
 })
 
 test('wideIn defaults to unfolded and tolerates junk', () => {
@@ -211,7 +248,8 @@ test('shows what the agent says, its own table and its background commands, and 
 
 test('the live card names its values, and stands there before the first reading', () => {
   const card = (v: View) => viewOf(snapshot(), v).cards.find(c => c.id === 'live')
-  assert.equal(card(view())?.pieces[0]?.images[0]?.alt, 'Live: 42 tokens per second, 1,234 tokens written, CPU 20%, RAM 8.0 of 16.0 GB')
+  const alts = card(view())?.pieces.map(p => p.images[0]?.alt)
+  assert.deepEqual(alts?.slice(1, 3), ['Live: 567 tokens this turn, 42 tokens per second, 1,234 tokens written', 'CPU 20%, RAM 8.0 of 16.0 GB'])
   assert.equal(card(view({ live: null }))?.height, card(view())?.height)
 })
 
@@ -225,5 +263,19 @@ test('counts a message once, however often it is told, and averages the last min
   meter.hear('c', now, undefined)
   assert.equal(meter.written().total, 1100)
   const pace = paceOf([meter.written(), { total: 60, recent: [{ at: now + 500, n: 60 }] }], now)
-  assert.deepEqual([pace.rate, pace.total, pace.bars.at(-1), pace.bars.at(-3), pace.bars.at(-21)], [11, 1160, 60, 600, 500])
+  assert.deepEqual([pace.rate, pace.total], [11, 1160])
+  assert.equal(writtenSince(meter.written(), now - 30_000), 600)
+})
+
+test('the count only rises while the work goes on, and a new count does not start the picture anew', () => {
+  const rising = createRising()
+  const turns = ([['a', 10], ['a', 40], ['a', 30], ['a', 50], ['', 45], ['b', 3]] as const).map(([key, n]) => rising(key, { turn: n, total: n }).turn)
+  assert.deepEqual(turns, [10, 40, 40, 50, 45, 3])
+  const picture = (turn: number, doing: Doing) => viewOf(snapshot(), view({ live: { from: live, to: { ...live, turn, doing } } })).cards[0]!.pieces[0]!.images[0]!.source
+  for (const doing of ['think', 'run'] as const) {
+    assert.equal(picture(1, doing), picture(2, doing))
+    assert.equal(picture(1, doing).match(/class="film"/g)?.length, 1)
+  }
+  assert.notEqual(picture(1, 'think'), picture(1, 'run'))
+  assert.ok(!/class="film"/.test(picture(1, 'rest')))
 })

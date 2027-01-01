@@ -8,9 +8,10 @@ import {
   FIGURE_W, FOOT_H, ITEM_H, LINGER, PLAN_HEAD_H, ROW_H, agentColor, agentName, callText, figureSvg, footSvg, headSvg, isBusy, isLingering, itemSvg, jobsNow, noteSvg, planHeadSvg, planSvg, rowAlt, rowSvg, rowsOf, stateText, tallyHeight, tallySvg, workOf,
 } from './agents'
 import { BELL_W, bellSvg } from './bell'
-import { ARROWS, HEAD_H, PAD, REDRAW, cardHead, hasRoom, isBookkeeping, modelName, nameOf, slab, svg, text, time, wrap } from './draw'
+import { doingSvg } from './brain'
+import { ARROWS, HEAD_H, PAD, REDRAW, cardHead, hasRoom, isBookkeeping, modelName, nameOf, setStill, slab, svg, text, time, wrap } from './draw'
 import { percentText, tr } from './lang'
-import { LIVE_H, NOTHING, liveAlt, liveSvg } from './live'
+import { COUNT_H, METER_H, NOTHING, brainWidth, countSvg, liveAlt, meterAlt, meterSvg } from './live'
 import { SHIFT_W, shiftArrows } from './order'
 import { ARROW_W, EMPTY_H, arrowSvg, emptySvg, heightOf, photoSvg } from './photo'
 import { ASK_H, askSvg, waitingIn, wayAlt, wayCard } from './roadmap'
@@ -20,12 +21,30 @@ export type Act =
   | { do: 'open'; key: string }
   | { do: 'leaf'; by: 1 | -1 }
   | { do: 'shift'; id: CardId; by: 1 | -1 }
-  | { do: 'chimes' | 'work' | 'way' | 'approve' }
+  | { do: 'chimes' | 'work' | 'told' | 'way' | 'approve' }
 type Button = { label: string; act: Act; isOpen?: boolean }
 type Drawing = { source: string; width: number; height: number; alt: string }
 type Unplaced = { key: string; images: Drawing[]; button?: Button }
 export type Piece = Unplaced & { x: number; y: number }
 export type Card = { id: CardId; name: string; height: number; pieces: Piece[] }
+
+/** So many of them show until the rest is asked for, each whole: it takes the lines it needs. */
+const MOST_TOLD = 3
+const TOLD_LINES = 7
+type Told = { key: string; title: string; mark: Mark; right: string; ticks?: number; alt: string }
+/** What an agent without a list of steps wrote on its way, as steps: each lasts until it writes the next. */
+const storyOf = ({ turnStartedAt, turnEndedAt, story = [], phase }: Status, hasCalls: boolean, now: number): Told[] => {
+  if (!story.length && (!hasCalls || turnEndedAt !== undefined)) return []
+  const start = { text: tr('Getting started', 'Einstieg'), at: turnStartedAt }
+  const all = story[0] && story[0].at - turnStartedAt < 5000 ? story : [start, ...story]
+  return all.map(({ text: title, at }, i) => {
+    const end = all[i + 1]?.at ?? turnEndedAt
+    const mark = end !== undefined ? 'ok' : phase === 'freigabe' ? 'wait' : 'now'
+    // The last one is the answer itself, which takes no time.
+    const right = end !== undefined && end - at >= 1000 ? time(end - at) : ''
+    return { key: `told-${at}-${i}`, title, mark, right, ...(end === undefined && { ticks: now - at }), alt: `${title}: ${end === undefined ? tr('in progress', 'in Arbeit') : tr('done', 'fertig')}` }
+  })
+}
 
 export type View = {
   W: number
@@ -35,6 +54,7 @@ export type View = {
   /** The agent whose note is open, or nothing. */
   look: string
   isWorkWide: boolean
+  isToldWide: boolean
   isWayWide: boolean
   photo: Shown | null
   /** The latest reading and the one before; until the first is here all stands at zero. */
@@ -83,6 +103,8 @@ const callStateText = (state: Call['state']): string =>
 const MOST_NEXT = 10
 const MOST_CALLS = 3
 const MOST_JOBS = 5
+/** A command may take this many lines. */
+const MOST_LINES = 3
 
 type Session = { prefix: string; agent: string; title: string; model: string; status: Status; calls: Call[]; jobs: Job[]; plan: Step[]; agents: Agent[] }
 
@@ -103,6 +125,8 @@ export const viewOf = (s: Snapshot, v: View): { cards: Card[]; next: number } =>
     const own = calls.filter(c => !x.jobs.some(j => j.startedAt === c.startedAt && j.title === c.detail))
     return { ...x, sat, calls, crew, work, jobs: jobsNow(x.jobs, sat).slice(-MOST_JOBS), recent: hasPlan ? [] : own.slice(-MOST_CALLS), color: agentColor(x.agent) }
   })
+
+  setStill(!s.hasSession || parts.every(p => p.crew.every(d => d.mood === 'schläft')))
 
   const noteOf = (p: (typeof parts)[number], id: string, link: Link): Unplaced[][] => {
     if (id !== v.look) return []
@@ -172,6 +196,23 @@ export const viewOf = (s: Snapshot, v: View): { cards: Card[]; next: number } =>
       const link = (): Link => ({ up: station > 0, down: station++ < last })
       const isPeer = p.prefix !== ''
 
+      const storyBlock = (): Unplaced[][] => {
+        const told = plan.length ? [] : storyOf(p.status, p.calls.length > 0, p.sat)
+        if (!told.length) return []
+        const isPassed = station <= last
+        const name = tr('Steps', 'Schritte')
+        const earlier = told.length - MOST_TOLD
+        const count = String(told.length)
+        const lines = v.isToldWide ? told : told.slice(-MOST_TOLD)
+        const word = earlier <= 0 ? '' : v.isToldWide ? tr('less', 'weniger') : tr(`${earlier} earlier ›`, `${earlier} frühere ›`)
+        return [
+          [piece(`told-${p.prefix}`, draw(planHeadSvg(W, name, count, word, isPassed), W, PLAN_HEAD_H, `${name}: ${count}`), word ? { label: `${name}: ${count}. ${v.isToldWide ? tr('Hide earlier steps', 'Frühere Schritte ausblenden') : tr('Show earlier steps', 'Frühere Schritte zeigen')}`, act: { do: 'told' }, isOpen: v.isToldWide } : undefined)],
+          ...lines.map((x, i) => {
+            const { source, height } = planSvg(W, { ...x, most: TOLD_LINES }, isPassed, i === lines.length - 1)
+            return [piece(`${p.prefix}${x.key}`, draw(source, W, height, x.alt))]
+          }),
+        ]
+      }
       const planBlock = (): Unplaced[][] => {
         if (!plan.length) return []
         const isPassed = station <= last
@@ -193,11 +234,11 @@ export const viewOf = (s: Snapshot, v: View): { cards: Card[]; next: number } =>
       const goneBlock = (): Unplaced[][] => {
         const through = tr(`${ticked} agents done`, `${ticked} Agenten fertig`)
         return [
-          ...(isFoldLine ? [[piece(isPeer ? `work-${p.prefix}` : 'work', draw(itemSvg(W, { title: through, state: 'fertig', right: foldWord }, link()), W, ITEM_H), { ...fold, label: `${through}. ${v.isWorkWide ? tr('Show fewer', 'Weniger zeigen') : tr('Show all', 'Alle zeigen')}` })]] : []),
+          ...(isFoldLine ? [[piece(isPeer ? `work-${p.prefix}` : 'work', draw(itemSvg(W, { title: through, state: 'fertig', right: foldWord }, link()).source, W, ITEM_H), { ...fold, label: `${through}. ${v.isWorkWide ? tr('Show fewer', 'Weniger zeigen') : tr('Show all', 'Alle zeigen')}` })]] : []),
           ...gone.flatMap(x => {
             const here = link()
             const alt = `${x.title}: ${stateText(x.state)}`
-            const line = draw(itemSvg(W, { ...x, right: x.clock }, here), W, ITEM_H, alt)
+            const line = draw(itemSvg(W, { ...x, right: x.clock }, here).source, W, ITEM_H, alt)
             return x.agentId === undefined ? [[piece(`item-${x.id}`, line)]] : [[piece(`item-${x.id}`, line, look(x.agentId, alt))], ...noteOf(p, x.agentId, here)]
           }),
         ]
@@ -213,18 +254,20 @@ export const viewOf = (s: Snapshot, v: View): { cards: Card[]; next: number } =>
         p.recent.map(c => {
           const text = callText(c)
           const right = c.endedAt !== undefined ? time(c.endedAt - c.startedAt) : ''
-          return [piece(`item-${p.prefix}call-${c.id}`, draw(itemSvg(W, { title: text, state: 'offen', right, mark: CALL_MARK[c.state] }, link()), W, ITEM_H, `${text}: ${callStateText(c.state)}`))]
+          const { source, height } = itemSvg(W, { title: text, state: 'offen', right, mark: CALL_MARK[c.state], most: MOST_LINES }, link())
+          return [piece(`item-${p.prefix}call-${c.id}`, draw(source, W, height, `${text}: ${callStateText(c.state)}`))]
         })
 
       const jobsBlock = (): Unplaced[][] =>
         p.jobs.map(j => {
           const title = `${tr('Background', 'Hintergrund')} · ${j.title}`
           const clock = j.endedAt === undefined ? { ticks: p.sat - j.startedAt } : { right: time(j.endedAt - j.startedAt) }
-          return [piece(`item-${p.prefix}job-${j.id}`, draw(itemSvg(W, { title, state: j.state === 'fehler' ? 'fehler' : 'offen', mark: CALL_MARK[j.state], ...clock }, link()), W, ITEM_H, `${title}: ${callStateText(j.state)}`))]
+          const { source, height } = itemSvg(W, { title, state: j.state === 'fehler' ? 'fehler' : 'offen', mark: CALL_MARK[j.state], most: MOST_LINES, ...clock }, link())
+          return [piece(`item-${p.prefix}job-${j.id}`, draw(source, W, height, `${title}: ${callStateText(j.state)}`))]
         })
 
       // Each agent's row heads its plan or its last calls, then what runs beside it and its helpers.
-      return [...rowsBlock(p.crew.slice(0, 1)), ...planBlock(), ...jobsBlock(), ...recentBlock(), ...goneBlock(), ...rowsBlock(p.crew.slice(1))]
+      return [...rowsBlock(p.crew.slice(0, 1)), ...planBlock(), ...storyBlock(), ...jobsBlock(), ...recentBlock(), ...goneBlock(), ...rowsBlock(p.crew.slice(1))]
     })
 
     return [
@@ -242,8 +285,17 @@ export const viewOf = (s: Snapshot, v: View): { cards: Card[]; next: number } =>
   const asks = waitingIn(s.roadmap)
   const way = s.roadmap && wayCard(W, s.roadmap, isWayWide ? 'all' : 'flow')
   const photoH = photo ? heightOf(photo, W) : 0
+  const { from, to } = v.live ?? { from: null, to: NOTHING }
+  const brainW = brainWidth(W)
   const lines: Record<CardId, Unplaced[][] | null> = {
-    live: [[piece('live', draw(liveSvg(W, v.live?.from ?? null, v.live?.to ?? NOTHING), W, LIVE_H, v.live ? liveAlt(v.live.to) : 'Live'))]],
+    // Drawings of their own: a new count does not start the picture anew.
+    live: [
+      [
+        piece('doing', draw(doingSvg(brainW, COUNT_H, to.doing), brainW, COUNT_H)),
+        piece('live', draw(countSvg(W - brainW, from, to, v.at), W - brainW, COUNT_H, v.live ? liveAlt(to) : 'Live')),
+      ],
+      [piece('meters', draw(meterSvg(W, from, to), W, METER_H, v.live ? meterAlt(to) : ''))],
+    ],
     ask: s.hasSession && asks ? [[piece('approve', draw(askSvg(W, asks), W, ASK_H), { label: `${asks.stretch.name}: ${tr('approve', 'abnehmen')}`, act: { do: 'approve' } })]] : null,
     agents: s.hasSession ? agents() : [[piece('rest', restSvg(W))]],
     photo: photo

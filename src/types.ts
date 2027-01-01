@@ -98,6 +98,8 @@ export type Status = {
   prompt: string
   // The newest thing the agent wrote in this turn, in one line.
   said?: string
+  // All it wrote on the way to this task's end, one line each: its steps, where it keeps no list.
+  story?: { text: string; at: number }[]
   turnStartedAt: number
   turnEndedAt?: number
   calls: number

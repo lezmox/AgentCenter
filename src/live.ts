@@ -1,6 +1,6 @@
 // The live card: how fast the agents write, what they have written so far, and how busy the computer is.
 import type { Live } from './protocol'
-import { AMBER, ARROWS, CLAY, GREEN, PAD, RED, slab, svg, text, widthOf } from './draw'
+import { AMBER, ARROWS, CLAY, GREEN, PAD, RED, fit, slab, svg, text, ticking, widthOf } from './draw'
 import { percentText, tr } from './lang'
 
 // --- counting --------------------------------------------------------------
@@ -26,27 +26,38 @@ export const createMeter = (): Meter => {
   }
 }
 
-const BARS = 30
-const BAR_MS = 10_000
 const MINUTE = 60_000
 
-/** Several sessions as one. A message is only written down once it is through, so the speed is the last minute's average. */
-export const paceOf = (all: Written[], now: number): Pick<Live, 'rate' | 'total' | 'bars'> => {
-  const bars = Array.from({ length: BARS }, () => 0)
-  const newest = Math.floor(now / BAR_MS)
-  let lately = 0
-  for (const { at, n } of all.flatMap(w => w.recent)) {
-    if (at > now - MINUTE) lately += n
-    const i = BARS - 1 - (newest - Math.floor(at / BAR_MS))
-    if (i >= 0) bars[Math.min(i, BARS - 1)]! += n
+/** Several sessions as one. The speed is the last minute's average. */
+export const paceOf = (all: Written[], now: number): Pick<Live, 'rate' | 'total'> => {
+  const lately = all.flatMap(w => w.recent).reduce((sum, { at, n }) => (at > now - MINUTE ? sum + n : sum), 0)
+  return { rate: Math.round(lately / 60), total: all.reduce((sum, w) => sum + w.total, 0) }
+}
+
+/** What one session wrote from `start` on. */
+export const writtenSince = (w: Written, start: number): number => w.recent.reduce((sum, { at, n }) => (at >= start ? sum + n : sum), 0)
+
+type Count = Pick<Live, 'turn' | 'total'>
+/**
+ * A count that only rises while the same work (`key`) goes on: between the end of a message and its line in the
+ * transcript it would fall for a moment, and an estimate can be a little too high. At rest it is what was written.
+ */
+export const createRising = (): ((key: string, now: Count) => Count) => {
+  let last = { key: '', turn: 0, total: 0 }
+  return (key, now) => {
+    const isSame = key !== '' && key === last.key
+    last = { key, turn: isSame ? Math.max(last.turn, now.turn) : now.turn, total: isSame ? Math.max(last.total, now.total) : now.total }
+    return { turn: last.turn, total: last.total }
   }
-  return { rate: Math.round(lately / 60), total: all.reduce((sum, w) => sum + w.total, 0), bars }
 }
 
 // --- drawing ---------------------------------------------------------------
 
-export const LIVE_H = 92
-export const NOTHING: Live = { cpu: 0, used: 0, size: 0, rate: 0, total: 0, bars: [] }
+/** The brain with the count beside it, and beneath them what the computer does. */
+export const COUNT_H = 78
+export const METER_H = 28
+export const brainWidth = (W: number): number => Math.round(Math.min(112, W * 0.34))
+export const NOTHING: Live = { cpu: 0, used: 0, size: 0, rate: 0, total: 0, turn: 0, doing: 'rest' }
 
 const grouped = (n: number): string => String(n).replace(/\B(?=(\d{3})+$)/g, tr(',', '.'))
 const gb = (bytes: number): string => (bytes / 2 ** 30).toFixed(1).replace('.', tr('.', ','))
@@ -74,27 +85,9 @@ const odometer = (x: number, y: number, size: number, cls: string, from: number,
 }
 const counterWidth = (n: number, size: number): number => [...grouped(n)].reduce((w, ch) => w + size * (/\d/.test(ch) ? 0.6 : 0.28), 0)
 
-/** The last five minutes as one soft line over its own shade, a dot at its end. */
-const curve = (W: number, top: number, bottom: number, values: number[]): string => {
-  const peak = Math.max(1, ...values)
-  const inner = W - 2 * PAD - 4
-  const points = values.map((n, i) => [PAD + (i * inner) / Math.max(1, values.length - 1), bottom - (n / peak) * (bottom - top)] as const)
-  const last = points.at(-1) ?? [PAD + inner, bottom]
-  const [first = last] = points
-  // Halfway between two points the line is level or leans, never sharp.
-  const line = points.slice(1).map(([x, y], i) => {
-    const [px, py] = points[i]!
-    const middle = ((px + x) / 2).toFixed(1)
-    return `C${middle} ${py.toFixed(1)} ${middle} ${y.toFixed(1)} ${x.toFixed(1)} ${y.toFixed(1)}`
-  }).join('')
-  const start = `M${first[0].toFixed(1)} ${first[1].toFixed(1)}`
-  return `<path class="a" d="${start}${line}V${bottom + 3}H${PAD}Z" opacity=".13"/><path class="a-l" d="${start}${line}" stroke-width="1.800" stroke-linecap="round"/>
-<circle class="a" cx="${last[0].toFixed(1)}" cy="${last[1].toFixed(1)}" r="3"/>`
-}
-
 /** A thin bar between its name and its value. */
 const meterBar = (x: number, w: number, name: string, from: number, to: number): string => {
-  const y = LIVE_H - 13
+  const y = METER_H - 13
   const value = percentText(Math.round(to * 100))
   const left = x + widthOf(name, 11.5) * 1.05 + 7
   const long = x + w - widthOf('100%', 11.5) * 1.05 - 5 - left
@@ -104,32 +97,51 @@ const meterBar = (x: number, w: number, name: string, from: number, to: number):
 }
 
 export const liveAlt = (l: Live): string =>
+  l.since !== undefined ? `Live: ${runs()}` : tr(
+    `Live: ${grouped(l.turn)} tokens this turn, ${l.rate} tokens per second, ${grouped(l.total)} tokens written`,
+    `Live: ${grouped(l.turn)} Token in dieser Runde, ${l.rate} Token pro Sekunde, ${grouped(l.total)} Token geschrieben`,
+  )
+export const meterAlt = (l: Live): string =>
   tr(
-    `Live: ${l.rate} tokens per second, ${grouped(l.total)} tokens written, CPU ${percentText(l.cpu)}, RAM ${gb(l.used)} of ${gb(l.size)} GB`,
-    `Live: ${l.rate} Token pro Sekunde, ${grouped(l.total)} Token geschrieben, CPU ${percentText(l.cpu)}, RAM ${gb(l.used)} von ${gb(l.size)} GB`,
+    `CPU ${percentText(l.cpu)}, RAM ${gb(l.used)} of ${gb(l.size)} GB`,
+    `CPU ${percentText(l.cpu)}, RAM ${gb(l.used)} von ${gb(l.size)} GB`,
   )
 
-/** Everything moves from `from` to `to` once, as the drawing appears. */
-export const liveSvg = (W: number, from: Live | null, to: Live): string => {
+const MOVES = `<style>.roll,.grow{animation:roll 1.500s steps(6)}.grow{animation-name:grow}
+@keyframes roll{from{transform:none}}@keyframes grow{from{width:var(--f)}}
+@media (prefers-reduced-motion:reduce){.roll,.grow{animation:none}}</style>`
+
+const runs = (): string => tr('Running a tool', 'Ein Werkzeug läuft')
+
+/** The tokens of this turn, rolling on from `from`, and what stands behind them. */
+export const countSvg = (W: number, from: Live | null, to: Live, at: number): string => {
+  // Nothing is written while a tool runs: then its clock counts.
+  if (to.since !== undefined)
+    return svg(W, COUNT_H, { a: CLAY }, `${slab(W, COUNT_H, { top: true, left: false })}${ticking(4, 40, Math.max(0, at - to.since), { size: 28, weight: 700, cls: 'a' })}${text(4, 59, fit(runs(), 12, W - PAD - 4), { size: 12, cls: 's' })}`)
   const was = from ?? NOTHING
-  const end = W - ARROWS
-  const unit = tr('tokens/s', 'Token/s')
-  const unitAt = PAD + counterWidth(to.rate, 24) + 6
-  const room = end - unitAt - widthOf(unit, 12) - 14
-  const total = counterWidth(to.total, 12.5)
-  const words = [tr('written', 'geschrieben'), ''].find(w => total + (w ? widthOf(w, 12) + 5 : 0) <= room)
-  const wordsWide = words ? widthOf(words, 12) * 1.03 + 5 : 0
+  const room = W - ARROWS - 4
+  const unit = tr('tokens', 'Token')
+  const size = Math.min(28, (28 * room) / (counterWidth(to.turn, 28) + widthOf(unit, 13) + 7))
+  const speed = `${to.rate} ${tr('tokens/s', 'Token/s')}`
+  const total = `${grouped(to.total)} ${tr('written', 'geschrieben')}`
+  const isOne = widthOf(`${speed} · ${total}`, 12) <= W - PAD - 4
+  const y = isOne ? 40 : 32
+  return svg(
+    W,
+    COUNT_H,
+    { a: CLAY },
+    `${MOVES}${slab(W, COUNT_H, { top: true, left: false })}${odometer(4, y, size, 'a', was.turn, to.turn)}${text(4 + counterWidth(to.turn, size) + 7, y, unit, { size: 13, cls: 's' })}
+${(isOne ? [`${speed} · ${total}`] : [speed, total]).map((l, i) => text(4, y + 19 + i * 16, fit(l, 12, W - PAD - 4), { size: 12, cls: 's' })).join('')}`,
+  )
+}
+
+export const meterSvg = (W: number, from: Live | null, to: Live): string => {
+  const was = from ?? NOTHING
   const half = (W - 2 * PAD - 16) / 2
   return svg(
     W,
-    LIVE_H,
-    { a: CLAY, low: GREEN, mid: AMBER, high: RED },
-    `<style>.roll,.grow{animation:roll .7s cubic-bezier(.2,.8,.2,1)}.grow{animation-name:grow}
-@keyframes roll{from{transform:none}}@keyframes grow{from{width:var(--f)}}
-@media (prefers-reduced-motion:reduce){.roll,.grow{animation:none}}</style>
-${slab(W, LIVE_H, { top: true, bottom: true })}${odometer(PAD, 30, 24, 'a', was.rate, to.rate)}${text(unitAt, 30, unit, { size: 12, cls: 's' })}
-${words === undefined ? '' : `${odometer(end - wordsWide - total, 30, 12.5, 't', was.total, to.total)}${words && text(end, 30, words, { size: 12, cls: 'm', end: true })}`}
-${curve(W, 42, 64, to.bars)}
-${meterBar(PAD, half, 'CPU', was.cpu / 100, to.cpu / 100)}${meterBar(PAD + half + 16, half, W < 320 ? 'RAM' : `RAM ${gb(to.used)} GB`, shareOf(was), shareOf(to))}`,
+    METER_H,
+    { low: GREEN, mid: AMBER, high: RED },
+    `${MOVES}${slab(W, METER_H, { bottom: true })}${meterBar(PAD, half, 'CPU', was.cpu / 100, to.cpu / 100)}${meterBar(PAD + half + 16, half, W < 320 ? 'RAM' : `RAM ${gb(to.used)} GB`, shareOf(was), shareOf(to))}`,
   )
 }

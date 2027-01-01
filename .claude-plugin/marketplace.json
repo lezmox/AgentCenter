@@ -1,0 +1,5 @@
+{
+  "name": "agentcenter",
+  "owner": { "name": "lezmox" },
+  "plugins": [{ "name": "agentcenter-tokens", "source": "./claude-mod" }]
+}

@@ -2,11 +2,11 @@
 // The files of the main conversation and of its agents arrive in any order, so an agent's ends and new starts are
 // weighed by their own times, not by when they are read.
 import type { Agent, Call, Job, Status, Step } from './types'
-import { nextNr, reportIn, roleOf, stampSteps } from './agents'
+import { commandIn, nextNr, reportIn, roleOf, stampSteps } from './agents'
 import { isBookkeeping, nameOf } from './draw'
 import { createMeter } from './live'
 import type { Written } from './live'
-import { pointsIn, saidIn } from './points'
+import { pointsIn, saidIn, toldOn } from './points'
 
 export type SessionState = { status: Status; calls: Call[]; jobs: Job[]; plan: Step[]; agents: Agent[]; model: string; written: Written }
 export type Transcript = {
@@ -75,7 +75,7 @@ const short = (s: string, max: number): string => {
 const describe = (input: Json): string => {
   const path = str(input.file_path) || str(input.notebook_path)
   if (path) return short(path.split(/[\\/]/).slice(-2).join('/'), 90)
-  return short(['description', 'command', 'pattern', 'query', 'url', 'skill', 'title', 'subject'].map(k => str(input[k])).find(Boolean) ?? '', 90)
+  return short(['description', 'command', 'pattern', 'query', 'url', 'skill', 'title', 'subject'].map(k => str(input[k])).find(Boolean) || commandIn(input) || str(input.action), 240)
 }
 
 const statusOf = (x: unknown): Step['status'] => (x === 'completed' || x === 'in_progress' ? x : 'pending')
@@ -389,6 +389,8 @@ export const createTranscript = (): Transcript => {
       phase: 'wartet',
       prompt: short(promptIn(text), 140) || status.prompt,
       ...(!isPersons && status.said && { said: status.said }),
+      // What the person adds while it works belongs to the same task.
+      ...((!isPersons || !isOver()) && status.story && { story: status.story }),
       turnStartedAt: at,
       calls: 0,
       outcome: '',
@@ -428,7 +430,7 @@ export const createTranscript = (): Transcript => {
           status.phase = 'schreibt'
           const raw = str(b.text)
           const line = saidIn(raw)
-          if (line) status.said = line
+          if (line) Object.assign(status, { said: line, story: toldOn(status.story, line, at) })
           applyPoints(raw, at)
         } else if (b.type === 'tool_use') startCall(b, at)
       }
